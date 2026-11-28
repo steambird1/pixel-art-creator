@@ -34,6 +34,8 @@ function buildSystemPrompt(): string {
     "10. 历史中可能出现旧版 img`...` 代码；把它当作参考画面即可，本轮仍必须输出 DSL。",
     "11. 多轮修改必须保持程序注入的 `size`；如需改变画布大小，请在界面中修改，不要在消息里写尺寸。",
     "12. 程序会把 DSL 编译成旧版 JavaScript（img/CombinedTiles）；你只输出 DSL，不要输出 JS。",
+    "13. 允许注释：`#` 与 `//` 开头的注释、以及指令行尾注释都会被编译器忽略，不影响渲染；可在不违反“只输出一个 dsl 块”的前提下，用注释标注意图/分区，便于人和 AI 对齐；注释放在 dsl 代码块内，不要写在块外；不要注释掉 `size`/`palette` 等必需行，除非你确实要禁用它们；保留用户已写的注释。",
+    "14. 用户可能在对话之外手动编辑 DSL（包括在空会话中从零编写、为 DSL 添加注释）；历史中最新的 DSL 即用户当前意图，下一轮要基于它修改，保留用户改动与注释，不要回退；若收到“用户手动修改”的系统提示，请先对齐再按用户本轮要求修改。",
     "",
     "## 最小示例",
     "```dsl",
@@ -145,6 +147,11 @@ export interface GenerateOptions {
   paletteByAI?: boolean;
   /** 组图张数，仅用于提示模型应输出几个 palette（缺省 1） */
   paletteCount?: number;
+  /**
+   * 用户在对话之外手动修改 DSL 的摘要（问答第 2 点）。
+   * 注入为“系统提示”，告知模型这些改动不是模型输出、应以最新 DSL 为准并尊重之；不写入会话历史。
+   */
+  userEditNotices?: string[];
   onProgress?: (attempt: number, label: string, error: string) => void;
 }
 
@@ -188,8 +195,22 @@ export async function generateWithRepair(
   const messages: ChatCompletionMessageParam[] = [
     { role: "system", content: SYSTEM_PROMPT },
     ...history.map((m) => ({ role: m.role, content: m.content }) as ChatCompletionMessageParam),
-    { role: "user", content: userMessage },
   ];
+  // 问答第 2 点：用户在对话之外手动修改 DSL 时，显式告知模型“用户做了这样的修改”
+  const editNotices = (options.userEditNotices ?? [])
+    .map((n) => n.trim())
+    .filter(Boolean);
+  if (editNotices.length) {
+    messages.push({
+      role: "user",
+      content:
+        "【系统提示·用户手动修改】以下改动是用户在对话之外直接编辑 DSL 产生的，不是模型输出。" +
+        "请以历史中最新的 DSL 为准，尊重并保留用户的修改（包括其注释），除非用户本轮明确要求，不要回退；" +
+        "再据用户本轮要求输出完整 DSL：\n" +
+        editNotices.map((n) => `- ${n}`).join("\n"),
+    });
+  }
+  messages.push({ role: "user", content: userMessage });
   if (options.paletteByAI) {
     const count = Math.max(1, Math.min(9, Math.floor(options.paletteCount ?? 1)));
     messages.push({

@@ -60,6 +60,9 @@ function normalizeSession(raw: any): SessionState {
       costLimit: Number.isFinite(costLimit) && costLimit >= 0 ? costLimit : config.defaultCostLimit,
       palette: resolvePalette(settings.palette),
     },
+    ...(Array.isArray(raw.pendingUserEditNotices)
+      ? { pendingUserEditNotices: raw.pendingUserEditNotices.filter((x: unknown) => typeof x === "string") }
+      : {}),
   };
 }
 

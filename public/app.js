@@ -19,6 +19,7 @@ const state = {
   busy: false,
   dslEditing: false, // 是否正在编辑 DSL（避免误发消息丢失修改）
   dslApplying: false, // 应用 DSL 修改的请求是否进行中
+  manualDslApplying: false, // 手动创建/应用 DSL 的请求是否进行中
   sizeUnit: "px",  // 画布输入单位：px / tile
   lastSize: { width: 16, height: 16 }, // 最近一次有效的像素尺寸
 };
@@ -591,7 +592,8 @@ function renderChat() {
       bubble(
         "hint",
         "新会话已就绪。默认 16×16，可在消息中指定如 32*32；复杂场景会自动拆分为 16×16 图块。\n" +
-          "顶部可切换「仅 chat / 自动升级 / 深度思考」，并设置本会话费用上限。",
+          "顶部可切换「仅 chat / 自动升级 / 深度思考」，并设置本会话费用上限。\n" +
+          "无需任何对话：展开右侧「✏️ 手动编辑 DSL（无需对话）」即可从零编写 DSL（不调用模型、不计费）。",
       ),
     );
     scrollChatToBottom();
@@ -713,8 +715,10 @@ function showTurn(turn) {
     $("tileBox").hidden = true;
     $("groupVariants").hidden = true;
     $("groupVariants").innerHTML = "";
+    setupManualDsl();
     return;
   }
+  $("manualDslBox").hidden = true;
   const info = groupInfoFor(turn);
   $("previewImg").src = turn.imageData || turnImageUrl(turn);
   $("turnTitle").textContent = turnDisplayLabel(turn, info);
@@ -1272,6 +1276,10 @@ async function send(text, opts = {}) {
     alert("请先保存或取消 DSL 编辑，再发送新消息。");
     return;
   }
+  if (!$("manualDslBox").hidden) {
+    alert("请先应用或完成手动 DSL 编辑，再发送新消息。");
+    return;
+  }
   const targetSize = readTargetSize();
   if (!targetSize) {
     alert(
@@ -1463,6 +1471,75 @@ async function runTrace() {
 
 /* ---------------- DSL 手动编辑 ---------------- */
 
+/* 新功能：在未进行任何对话的情况下，直接从零手动编写 / 编辑 DSL（不调用模型、不计费） */
+
+function manualDslTemplate() {
+  const size = readTargetSize() ?? state.lastSize ?? { width: 16, height: 16 };
+  const w = size.width;
+  const h = size.height;
+  return (
+    `size ${w} ${h}\n` +
+    `bg .\n` +
+    `# 在此编写绘图指令；# 与 // 开头为注释（会被编译器忽略，不影响渲染，可用来标注意图）。\n` +
+    `# 至少需要一条可见绘制指令（不能全透明）；所有图形必须完全位于画布内。\n` +
+    `pixel 0 0 1`
+  );
+}
+
+function setupManualDsl() {
+  const box = $("manualDslBox");
+  box.hidden = false;
+  const area = $("manualDslArea");
+  if (!area.value.trim()) area.value = manualDslTemplate();
+  $("manualDslError").hidden = true;
+  $("manualDslError").textContent = "";
+}
+
+async function applyManualDsl() {
+  if (!state.sessionId || state.busy || state.manualDslApplying) return;
+  const dsl = $("manualDslArea").value.trim();
+  const errEl = $("manualDslError");
+  if (!dsl) {
+    errEl.textContent = "未应用更改：DSL 不能为空。";
+    errEl.hidden = false;
+    return;
+  }
+  const btn = $("manualDslSaveBtn");
+  state.manualDslApplying = true;
+  btn.disabled = true;
+  const label = btn.textContent;
+  btn.textContent = "应用中…";
+  errEl.hidden = true;
+  try {
+    const targetSize = readTargetSize();
+    const data = await api(`/api/session/${state.sessionId}/dsl`, {
+      method: "POST",
+      body: {
+        dsl,
+        scale: Number($("scale").value),
+        ...(targetSize ? { size: targetSize } : {}),
+      },
+    });
+    await openSession(state.sessionId);
+    const idx = data.turn?.index;
+    const updated = Number.isFinite(idx) ? state.session.turns.find((t) => t.index === idx) : null;
+    if (updated) showTurn(updated);
+    $("dslBox").open = true;
+    $("chat").appendChild(
+      bubble("hint", `已创建第 ${idx ?? "?"} 轮（手动编辑 DSL）；未调用模型，未计费。`),
+    );
+    scrollChatToBottom();
+    await refreshSessionList(state.sessionId);
+  } catch (e) {
+    errEl.textContent = `未应用更改：${e.message}`;
+    errEl.hidden = false;
+  } finally {
+    state.manualDslApplying = false;
+    btn.disabled = false;
+    btn.textContent = label || "✅ 创建 / 应用";
+  }
+}
+
 function startDslEdit() {
   const turn = state.viewTurn;
   if (!turn?.dsl || state.busy || state.dslApplying) return;
@@ -1540,6 +1617,10 @@ $("composer").addEventListener("submit", (ev) => {
     alert("请先保存或取消 DSL 编辑，再发送新消息。");
     return;
   }
+  if (!$("manualDslBox").hidden) {
+    alert("请先应用或完成手动 DSL 编辑，再发送新消息。");
+    return;
+  }
   $("input").value = "";
   send(text);
 });
@@ -1561,6 +1642,18 @@ $("gridToggle").addEventListener("change", updateGridOverlay);
 $("tileGridToggle").addEventListener("change", updateGridOverlay);
 $("previewImg").addEventListener("load", updateGridOverlay);
 $("backBtn").addEventListener("click", backToThisTurn);
+
+$("manualDslSaveBtn").addEventListener("click", applyManualDsl);
+$("manualDslArea").addEventListener("input", () => {
+  $("manualDslError").hidden = true;
+  $("manualDslError").textContent = "";
+});
+$("manualDslArea").addEventListener("keydown", (ev) => {
+  if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+    ev.preventDefault();
+    applyManualDsl();
+  }
+});
 
 $("dslEditBtn").addEventListener("click", startDslEdit);
 $("dslSaveBtn").addEventListener("click", saveDslEdit);

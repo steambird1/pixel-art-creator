@@ -6,8 +6,8 @@ import { config } from "./config.js";
 import { BudgetExceededError, GenerationError, generateWithRepair } from "./chat.js";
 import { combineTiles, gridSize, renderDiffPNG, renderPNG } from "./render.js";
 import { isTierKey, nextTierKey, tierForKey, type TierKey } from "./modes.js";
-import { parseAIOutput, toCode } from "./parse.js";
-import { paletteSignature, resolveEditedPalettes } from "./dslEdit.js";
+import { parseAIOutput } from "./parse.js";
+import { diffDslLines, paletteSignature, resolveEditedPalettes } from "./dslEdit.js";
 import { validateResult } from "./validate.js";
 import {
   DEFAULT_PALETTE,
@@ -90,7 +90,11 @@ function rebuildGallery(s: SessionState): void {
         .join("");
       const tiles = first.tileStats ? ` · ${first.tileStats.total} tiles` : "";
       const pal = groupCount === 1 && first.palette ? ` · ${escapeHTML(first.palette.label ?? first.palette.name)}` : "";
-      const srcTag = variants.some((t) => t.source === "trace") ? " · 描摹" : "";
+      const srcTag = variants.some((t) => t.source === "trace")
+        ? " · 描摹"
+        : variants.some((t) => t.source === "manual")
+          ? " · 手动"
+          : "";
       const edited = variants.some((t) => t.editedAt) ? " · 手动编辑" : "";
       const cost = variants.reduce((sum, t) => sum + (t.cost ?? 0), 0);
       return (
@@ -121,6 +125,29 @@ function escapeHTML(s: string): string {
 
 function roundCost(n: number): number {
   return Number(n.toFixed(6));
+}
+
+/** 问答第 2 点：把“用户手动修改 DSL”的摘要攒起来，下一轮 /api/chat 注入模型后清空 */
+const MAX_PENDING_NOTICES = 50;
+function pushUserEditNotice(s: SessionState, text: string): void {
+  const list = (s.pendingUserEditNotices ??= []);
+  list.push(text);
+  if (list.length > MAX_PENDING_NOTICES) list.splice(0, list.length - MAX_PENDING_NOTICES);
+}
+
+/** 构造给模型的“用户手动修改”摘要（含行级 diff） */
+function userEditNotice(label: string, before: string | undefined, after: string, extra?: string): string {
+  const { added, removed, changed } = diffDslLines(before, after);
+  const head = `${label} 的 DSL 被用户手动修改${extra ? `（${extra}）` : ""}；请以历史中最新 DSL 为准，尊重用户修改与注释，不要回退`;
+  const lines: string[] = [head];
+  if (changed) {
+    lines.push(`变更摘要：+${added.length} / -${removed.length} 行`);
+    for (const l of added.slice(0, 12)) lines.push(`+ ${l}`);
+    for (const l of removed.slice(0, 12)) lines.push(`- ${l}`);
+    if (added.length > 12) lines.push(`…（+ 还有 ${added.length - 12} 行）`);
+    if (removed.length > 12) lines.push(`…（- 还有 ${removed.length - 12} 行）`);
+  }
+  return lines.join("\n");
 }
 
 /** 解析 UI 传入的画布尺寸；返回 null 表示未指定，字符串表示错误 */
@@ -465,8 +492,8 @@ app.post("/api/session/:id/turn/:index/dsl", (req, res) => {
   const invalid = validateResult(parsed, { width, height });
   if (invalid) return res.status(400).json({ error: invalid });
 
-  const canonical = toCode(parsed);
   const oldPalettes = palettesOfDsl(turn.dsl);
+  const beforeDsl = turn.dsl; // 用户修改前的 DSL，用于 Q2 变更摘要
   const newPalettes = parsed.palettes;
   const members = turn.groupId
     ? s.turns.filter((t) => t.groupId === turn.groupId).sort((a, b) => a.index - b.index)
@@ -490,7 +517,8 @@ app.post("/api/session/:id/turn/:index/dsl", (req, res) => {
     for (const { member, palette, js } of prepared) {
       const png = prepareTurnPng(member, grid, palette, width, height);
       writeFileSync(previewPath(s.id, png.file), png.buf);
-      member.dsl = canonical;
+      // Q1：保存用户原始 DSL（含 #/// 注释，不做规范化丢弃），便于人/AI 对齐；code 仍为规范化 JS
+      member.dsl = dsl;
       member.format = "dsl";
       member.width = width;
       member.height = height;
@@ -514,7 +542,11 @@ app.post("/api/session/:id/turn/:index/dsl", (req, res) => {
     historyIndex >= 0 &&
     historyIndex < s.messages.length &&
     s.messages[historyIndex]?.role === "assistant";
-  if (historyUpdated) s.messages[historyIndex].content = canonical;
+  if (historyUpdated) s.messages[historyIndex].content = dsl;
+
+  // Q2：告知模型“用户手动修改了 DSL”，下一轮 /api/chat 注入
+  const groupLabel = members.length > 1 ? `组图 ${members.length} 张` : `第 ${turn.index} 轮`;
+  pushUserEditNotice(s, userEditNotice(groupLabel, beforeDsl, dsl));
 
   saveSession(s);
   rebuildGallery(s);
@@ -856,6 +888,115 @@ app.post("/api/session/:id/turn/:index/merge-plan/undo", (req, res) => {
   res.json({ turn, session: s });
 });
 
+/**
+ * 新功能：在未进行任何对话的情况下，直接从零手动编写/编辑 DSL 并生成一轮。
+ * 不调用模型、不计费；同步一条用户 + 一条助手消息到对话历史，供后续 AI 修改使用；
+ * Q1：保留用户原始 DSL（含 # // 注释）；Q2：登记“用户手动创建/修改”摘要，下一轮 /api/chat 注入模型。
+ */
+app.post("/api/session/:id/dsl", (req, res) => {
+  const s = loadSession(req.params.id);
+  if (!s) return res.status(404).json({ error: "会话不存在" });
+
+  const dsl = typeof req.body?.dsl === "string" ? req.body.dsl.trim() : "";
+  if (!dsl) return res.status(400).json({ error: "DSL 不能为空" });
+  if (dsl.length > 200_000) return res.status(400).json({ error: "DSL 过长（最多 200000 字符）" });
+  if (!/(?:^|\n)\s*(?:size|canvas)\s*:?\s*\d{1,3}\s*(?:[x*×]\s*|\s+)\d{1,3}\b/i.test(dsl)) {
+    return res.status(400).json({ error: "DSL 必须包含 size W H 行" });
+  }
+
+  let parsed: ParseResult;
+  try {
+    parsed = parseAIOutput(dsl, null);
+  } catch (e) {
+    return res.status(400).json({ error: `DSL 编译失败：${e instanceof Error ? e.message : String(e)}` });
+  }
+  if (parsed.format !== "dsl") {
+    return res.status(400).json({ error: "这里只能保存 DSL，不能保存旧版 img / CombinedTiles 代码" });
+  }
+
+  const grid = parsedToGrid(parsed);
+  const { width, height } = gridSize(grid);
+  const invalid = validateResult(parsed, { width, height });
+  if (invalid) return res.status(400).json({ error: invalid });
+
+  // 调色板：DSL 显式 palette > 请求体 > 会话调色板
+  const sessionPal = sessionPalette(s);
+  let palette: Palette;
+  let paletteSource: "session" | "explicit";
+  if (parsed.palettes?.length) {
+    palette = parsed.palettes[0];
+    paletteSource = "explicit";
+  } else if (req.body?.palette !== undefined && req.body?.palette !== null) {
+    const raw = req.body.palette;
+    if (raw && typeof raw === "object" && Array.isArray((raw as any).colors)) {
+      const err = validatePaletteColors((raw as any).colors);
+      if (err) return res.status(400).json({ error: err });
+    }
+    palette = resolvePalette(raw);
+    paletteSource = "explicit";
+  } else {
+    palette = sessionPal;
+    paletteSource = "session";
+  }
+
+  const js = toJs(parsed, palette);
+  const turnIndex = s.turns.length + 1;
+  const file = `turn_${String(turnIndex).padStart(3, "0")}.png`;
+  const requestedScale = Math.min(64, Math.max(4, Number(req.body?.scale) || config.defaultScale));
+  const scaleCap = Math.max(1, Math.floor(MAX_RENDER_SIDE / Math.max(width, height)));
+  const scale = Math.max(1, Math.min(requestedScale, scaleCap));
+
+  try {
+    writeFileSync(previewPath(s.id, file), renderPNG(grid, scale, palette));
+  } catch (e) {
+    return res.status(500).json({ error: `渲染失败：${e instanceof Error ? e.message : String(e)}` });
+  }
+
+  const userPrompt =
+    typeof req.body?.prompt === "string" && req.body.prompt.trim()
+      ? req.body.prompt.trim().slice(0, 200)
+      : "手动编辑 DSL（未调用模型，不计费）";
+
+  const now = new Date().toISOString();
+  s.messages.push({ role: "user", content: userPrompt });
+  s.messages.push({ role: "assistant", content: dsl });
+  const msgLen = s.messages.length;
+
+  const turn: TurnRecord = {
+    index: turnIndex,
+    prompt: userPrompt,
+    code: js.code,
+    dsl,
+    png: `/preview/${s.id}/${file}`,
+    width,
+    height,
+    createdAt: now,
+    updatedAt: now,
+    editedAt: now,
+    scale,
+    ...(js.tileStats ? { tileStats: js.tileStats } : {}),
+    msgLen,
+    mode: "chat",
+    cost: 0,
+    usage: zeroUsage(),
+    attempts: 1,
+    tierLabel: "手动编辑",
+    format: "dsl",
+    palette,
+    paletteSource,
+    source: "manual",
+  };
+  s.turns.push(turn);
+
+  // Q2：告知模型“用户在空会话中手动创建 DSL”，下一轮 /api/chat 注入
+  pushUserEditNotice(s, userEditNotice(`第 ${turnIndex} 轮`, undefined, dsl, "手动创建，未调用模型"));
+
+  saveSession(s);
+  rebuildGallery(s);
+
+  res.json({ turn, turns: [turn], session: s, historyUpdated: true });
+});
+
 /** 生成：多轮对话核心入口（服务端含自动修复闭环、思考升级与费用守卫） */
 app.post("/api/chat", async (req, res) => {
   const { sessionId, message } = req.body ?? {};
@@ -925,6 +1066,8 @@ app.post("/api/chat", async (req, res) => {
 
   const attemptLog: Array<{ attempt: number; label: string; error: string }> = [];
   const lastTurn = s.turns[s.turns.length - 1];
+  // Q2：把用户在对话之外手动修改 DSL 的摘要传给模型（本轮不重复；成功后清空）
+  const pendingUserEditNotices = Array.isArray(s.pendingUserEditNotices) ? s.pendingUserEditNotices : [];
   try {
     const outcome = await generateWithRepair(s.messages, message.trim(), {
       mode,
@@ -934,6 +1077,7 @@ app.post("/api/chat", async (req, res) => {
       ...(lastTurn ? { defaultSize: { width: lastTurn.width, height: lastTurn.height } } : {}),
       palette: sessionPal,
       ...(paletteByAI ? { paletteByAI: true, paletteCount: requestedGroupCount } : {}),
+      ...(pendingUserEditNotices.length ? { userEditNotices: pendingUserEditNotices } : {}),
       budgetRemaining: remaining,
       onProgress: (attempt, label, error) => {
         attemptLog.push({ attempt, label, error });
@@ -1012,6 +1156,9 @@ app.post("/api/chat", async (req, res) => {
     // 写回干净的历史（用户消息 + DSL/旧版代码）；组图只写一次
     s.messages.push({ role: "user", content: message.trim() });
     s.messages.push({ role: "assistant", content: outcome.historyCode });
+
+    // Q2：本轮已把用户手动修改摘要告知模型，清空待通知队列（失败时不清空）
+    s.pendingUserEditNotices = [];
 
     s.spend = roundCost(s.spend + outcome.cost);
     saveSession(s);

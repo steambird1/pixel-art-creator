@@ -174,6 +174,36 @@ test("dsl: palette 非法名称 / 数量不足 / 出现在 size 之前时报错"
   assert.throws(() => compileDSL("palette default\nsize 8 8\npixel 0 0 1"), /size 之后/);
 });
 
+test("dsl: 允许 # 与 // 注释（行首/行尾），不影响渲染；不把 #RRGGBB 当注释", () => {
+  const src = [
+    "size 8 8",
+    "# 顶部注释",
+    "rect 0 0 4 4 5 // 行尾注释",
+    "// 另一条注释",
+    "pixel 5 5 2 # 尾部",
+  ].join("\n");
+  const r = compileDSL(src);
+  assert.equal(r.grid.rows[0][0], "5");
+  assert.equal(r.grid.rows[5][5], "2");
+  assert.equal(r.width, 8);
+  assert.ok(r.comments && r.comments.length >= 3);
+  assert.ok(r.comments!.some((c) => c.text.includes("顶部注释")));
+  assert.ok(r.comments!.some((c) => c.text.includes("另一条注释")));
+  // 规范化源码不保留注释
+  assert.doesNotMatch(r.source, /注释/);
+  assert.doesNotMatch(r.source, /\/\//);
+  // 无注释时 comments 为空/未提供
+  assert.ok(!compileDSL("size 8 8\npixel 0 0 1").comments?.length);
+});
+
+test("dsl: palette custom 的 #RRGGBB 不是注释", () => {
+  const colors = Array.from({ length: 15 }, (_, i) => `#${(i * 0x111111).toString(16).padStart(6, "0")}`);
+  const r = compileDSL(`size 8 8\npalette custom ${colors.join(" ")}\npixel 0 0 1`);
+  assert.equal(r.palettes?.length, 1);
+  assert.deepEqual(r.palettes?.[0].colors, colors.map((x) => x.toUpperCase()));
+  assert.ok(!r.comments?.length);
+});
+
 test("dsl: 32x32 宝箱示例可编译、校验、渲染", () => {
   const source = [
     "size 32 32",
@@ -195,3 +225,4 @@ test("dsl: 32x32 宝箱示例可编译、校验、渲染", () => {
   const png = renderPNG(r.grid, 8);
   assert.ok(png.length > 100);
 });
+

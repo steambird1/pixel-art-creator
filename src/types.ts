@@ -15,6 +15,8 @@ interface ParseMeta {
   format?: OutputFormat;
   /** 模型通过 `palette` 指令自行指定的调色板（组图按顺序对应每张） */
   palettes?: Palette[];
+  /** DSL 源码中的注释（Q1：允许用户 / AI 为 DSL 做注释；不影响渲染；仅 DSL 产物） */
+  comments?: { line: number; text: string }[];
 }
 
 export type ParseResult =
@@ -103,6 +105,11 @@ export interface SessionState {
   /** 本会话累计实际费用（元） */
   spend: number;
   settings: SessionSettings;
+  /**
+   * 用户手动编辑 / 创建 DSL 后，尚未告知模型的修改摘要（问答第 2 点）。
+   * 下一次 /api/chat 调用会把这些摘要注入模型请求，成功后清空；不写入 `messages`，不影响 `msgLen`。
+   */
+  pendingUserEditNotices?: string[];
 }
 
 /** 一轮成功生成的记录 */
@@ -146,8 +153,8 @@ export interface TurnRecord {
   paletteSource?: "session" | "explicit";
   /** 组图共享 id（同一轮请求生成的 N 个调色板变体） */
   groupId?: string;
-  /** 本地描摹产物（未调用模型） */
-  source?: "model" | "trace";
+  /** 产物来源：模型生成 / 本地描摹 / 用户手动编写 DSL（未调用模型） */
+  source?: "model" | "trace" | "manual";
   /** 可回退的合并计划（若存在，code 由基准 + plan 派生） */
   mergePlan?: MergePlan;
   /** 首次合并前的基准代码（没有 DSL 时用于回退/重算） */

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { paletteSignature, resolveEditedPalettes } from "../src/dslEdit.js";
+import { diffDslLines, paletteSignature, resolveEditedPalettes } from "../src/dslEdit.js";
 import { PRESET_PALETTES, type Palette } from "../src/palettes.js";
 
 const gb = PRESET_PALETTES.gameboy;
@@ -53,6 +53,22 @@ test("dslEdit: 组图 palette 数量不匹配时拒绝", () => {
   const r = resolveEditedPalettes([gb], [nes, pastel], [gb, nes, pastel], def);
   assert.ok("error" in r);
   assert.match(r.error, /palette 行必须为 0、1 或 3 个/);
+});
+
+test("dslEdit: diffDslLines 行级 diff（Q2 用户手动修改摘要）", () => {
+  const before = "size 8 8\nrect 0 0 4 4 5\n# 旧注释\npixel 1 1 2";
+  const after = "size 8 8\nrect 0 0 4 4 7\n# 新注释\npixel 1 1 2\nhline 0 7 8 e";
+  const d = diffDslLines(before, after);
+  assert.equal(d.changed, true);
+  assert.ok(d.added.includes("rect 0 0 4 4 7"));
+  assert.ok(d.added.includes("# 新注释"));
+  assert.ok(d.added.includes("hline 0 7 8 e"));
+  assert.ok(d.removed.includes("rect 0 0 4 4 5"));
+  assert.ok(d.removed.includes("# 旧注释"));
+  // 无变化
+  assert.equal(diffDslLines(before, before).changed, false);
+  // before 为空
+  assert.ok(diffDslLines(undefined, after).added.length > 0);
 });
 
 test("dslEdit: signature 只比较名称与颜色", () => {

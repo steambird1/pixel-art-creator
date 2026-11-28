@@ -54,3 +54,26 @@ export function resolveEditedPalettes(
     : `组图共 ${currentPalettes.length} 张，palette 行必须为 0、1 或 ${currentPalettes.length} 个（当前 ${next.length} 个）`;
   return { error: hint };
 }
+
+/**
+ * 简单行级 diff（用于向模型说明“用户手动修改了什么”，问答第 2 点）。
+ * 忽略空行；以行为单位做多重集差，不计算移动。
+ */
+export function diffDslLines(
+  before: string | undefined,
+  after: string,
+): { added: string[]; removed: string[]; changed: boolean } {
+  const norm = (s: string | undefined): string[] =>
+    (s ?? "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+  const removed = norm(before);
+  const added: string[] = [];
+  for (const line of norm(after)) {
+    const i = removed.indexOf(line);
+    if (i >= 0) removed.splice(i, 1);
+    else added.push(line);
+  }
+  return { added, removed, changed: added.length > 0 || removed.length > 0 };
+}

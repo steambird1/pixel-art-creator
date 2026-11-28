@@ -125,6 +125,7 @@ export function parseAIOutput(text: string, hint: GridSizeHint | null = null): P
       source: compiled.source,
       format: "dsl",
       ...(compiled.palettes?.length ? { palettes: compiled.palettes } : {}),
+      ...(compiled.comments?.length ? { comments: compiled.comments } : {}),
     };
   }
 

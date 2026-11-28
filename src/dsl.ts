@@ -26,6 +26,19 @@ export interface DslCompileResult {
   height: number;
   /** `palette` 指令指定的调色板（组图按顺序对应每张） */
   palettes?: Palette[];
+  /**
+   * 源码中的注释（Q1：允许用户 / AI 为 DSL 做注释，以传达意图、对齐修改）。
+   * 注释不影响渲染；`#` 与 `//` 两种行首注释都支持，行尾注释也会被编译器忽略。
+   */
+  comments?: DslComment[];
+}
+
+/** 一条 DSL 注释 */
+export interface DslComment {
+  /** 1 基行号 */
+  line: number;
+  /** 注释文本（去掉 `#` / `//` 前缀） */
+  text: string;
 }
 
 /** 组图最多 9 张，对应最多 9 个 palette 指令 */
@@ -152,12 +165,16 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
   const canonicalOps: string[] = [];
   const canonicalPalettes: string[] = [];
   const palettes: Palette[] = [];
+  const comments: DslComment[] = [];
   let shapeOpCount = 0;
 
   const lines = source.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const lineNo = i + 1;
-    const line = lines[i]
+    const rawLine = lines[i];
+    // Q1：收集注释；注释不影响渲染，便于保留/传达意图
+    collectComment(rawLine, lineNo, comments);
+    const line = rawLine
       .replace(/\/\/.*$/, "")
       // `#` 注释：保留 #RRGGBB 形式的颜色（自定义调色板要用）
       .replace(/(^|\s)#(?![0-9a-fA-F]{6}\b).*$/, "$1")
@@ -396,7 +413,36 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
     width,
     height,
     ...(palettes.length ? { palettes } : {}),
+    ...(comments.length ? { comments } : {}),
   };
+}
+
+/** 收集一条注释（行首/行尾 `#` 或 `//`；不把 `#RRGGBB` 当作注释） */
+function collectComment(raw: string, lineNo: number, out: DslComment[]): void {
+  const t = raw.trim();
+  if (!t) return;
+  // 整行注释
+  if (t.startsWith("//")) {
+    out.push({ line: lineNo, text: t.slice(2).trim() });
+    return;
+  }
+  if (t.startsWith("#") && !/^#[0-9a-fA-F]{6}\b/.test(t)) {
+    out.push({ line: lineNo, text: t.slice(1).trim() });
+    return;
+  }
+  // 行尾注释 `// ...`
+  const slash = raw.indexOf("//");
+  if (slash >= 0) {
+    const txt = raw.slice(slash + 2).trim();
+    if (txt) out.push({ line: lineNo, text: txt });
+    return;
+  }
+  // 行尾注释 `# ...`（不是 #RRGGBB）
+  const m = raw.match(/(^|\s)#(?![0-9a-fA-F]{6}\b)(.*)$/);
+  if (m) {
+    const txt = (m[2] ?? "").trim();
+    if (txt) out.push({ line: lineNo, text: txt });
+  }
 }
 
 /**

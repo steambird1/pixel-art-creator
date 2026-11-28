@@ -190,6 +190,16 @@
           <textarea id="dslEditArea" class="dsl-edit" rows="16" spellcheck="false" aria-label="DSL 源码" hidden></textarea>
           <div id="dslError" class="dsl-error" role="alert" hidden></div>
         </details>
+
+        <details id="manualDslBox" class="dsl-box" hidden>
+          <summary>✏️ 手动编辑 DSL（无需对话）</summary>
+          <div class="dsl-toolbar">
+            <button id="manualDslSaveBtn" type="button">✅ 创建 / 应用</button>
+            <span id="manualDslHint" class="meta">无需任何对话即可从零编写绘图 DSL；不调用模型、不计费。`#` 与 `//` 开头为注释。</span>
+          </div>
+          <textarea id="manualDslArea" class="dsl-edit" rows="16" spellcheck="false" aria-label="手动 DSL 源码"></textarea>
+          <div id="manualDslError" class="dsl-error" role="alert" hidden></div>
+        </details>
       </section>
 
       <section class="history-card">
