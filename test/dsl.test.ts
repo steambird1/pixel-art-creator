@@ -69,6 +69,68 @@ test("dsl: mirror x / y", () => {
   assert.equal(my[2][1], ".");
 });
 
+test("dsl: rectt / framet 使用 tile 单位", () => {
+  const g = rows("size 32 32\nrectt 0 0 2 2 5\nframet 0 0 1 1 2");
+  assert.equal(g.length, 32);
+  assert.equal(g[0].length, 32);
+  assert.equal(g[0][0], "2"); // framet 边框
+  assert.equal(g[0][15], "2");
+  assert.equal(g[15][0], "2");
+  assert.equal(g[15][15], "2");
+  assert.equal(g[1][1], "5"); // rectt 填充
+  assert.equal(g[8][8], "5");
+  assert.equal(g[16][16], "5");
+
+  assert.throws(() => rows("size 20 20\nrectt 1 0 1 1 5"), /超出/);
+});
+
+test("dsl: pattern 复制 / 旋转 / 翻转", () => {
+  const base = [
+    "size 48 16",
+    "pixel 1 0 2",
+    "pixel 20 5 3",
+    "pattern 1 0 1 1 0 0",
+  ].join("\n");
+  const g = rows(base);
+  assert.equal(g[0][17], "2"); // tile0 -> tile1
+  assert.equal(g[0][1], "2"); // 源保留
+
+  const rot = rows("size 32 16\npixel 1 0 2\npattern 1 0 1 1 0 0 rot=90");
+  // 顺时针 90°：源 (1,0) -> 目标 tile 内 (15,1)
+  assert.equal(rot[1][31], "2");
+
+  const flip = rows("size 32 16\npixel 1 0 2\npattern 1 0 1 1 0 0 flip=x");
+  // 水平翻转：源 (1,0) -> 目标 tile 内 (14,0)
+  assert.equal(flip[0][30], "2");
+});
+
+test("dsl: pattern 先快照，重叠拷贝不拖影", () => {
+  const g = rows([
+    "size 48 16",
+    "pixel 0 0 2",   // tile0 = A
+    "pixel 20 5 3",  // tile1 = B
+    "pattern 1 0 2 1 0 0", // A,B -> tile1,tile2
+  ].join("\n"));
+  assert.equal(g[0][16], "2"); // 目标 tile1 = A
+  // 目标 tile2 = 源 tile1 = B（没有快照时源 tile1 已被 A 覆盖，B 会丢失）
+  assert.equal(g[5][16 + 20], "3");
+});
+
+test("dsl: pattern 非法参数 / 非正方形旋转报错", () => {
+  assert.throws(
+    () => rows("size 48 16\npixel 0 0 2\npattern 0 0 2 1 0 0 rot=90"),
+    /正方形/,
+  );
+  assert.throws(
+    () => rows("size 32 16\npattern 0 0 1 1 0 0 rot=45"),
+    /rot/,
+  );
+  assert.throws(
+    () => rows("size 32 16\npattern 0 0 1 1 0 0 flip=z"),
+    /flip/,
+  );
+});
+
 test("dsl: bg 铺底，后续指令覆盖", () => {
   const g = rows("size 8 8\nbg 7\npixel 0 0 1");
   assert.equal(g[0][0], "1");

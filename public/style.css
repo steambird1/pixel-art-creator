@@ -582,3 +582,6 @@ button:disabled { opacity: .5; cursor: not-allowed; }
   .merge-compare { grid-template-columns: 1fr; }
   .modal-card { padding: 12px; }
 }
+
+/* 统一 hidden 语义：覆盖 .stage-inner / .group-variants 等自定义 display，避免新建会话残留旧图 */
+[hidden] { display: none !important; }

@@ -121,6 +121,27 @@ test("sessions: 删除会话会移除 JSON，且拒绝非法 / 不存在 id", ()
   }
 });
 
+test("sessions: jsMode 默认 baked，可创建 compact 并兼容旧会话", () => {
+  const original = config.sessionsDir;
+  const dir = mkdtempSync(join(tmpdir(), "drawing-util-sessions-"));
+  config.sessionsDir = dir;
+  try {
+    const a = createSession();
+    assert.equal(a.settings.jsMode, "baked");
+    assert.equal(loadSession(a.id)?.settings.jsMode, "baked");
+
+    const b = createSession({ jsMode: "compact" });
+    assert.equal(loadSession(b.id)?.settings.jsMode, "compact");
+
+    // 旧会话 JSON 没有 jsMode：归一化为 baked
+    saveSession({ ...b, settings: { ...b.settings, jsMode: undefined } });
+    assert.equal(loadSession(b.id)?.settings.jsMode, "baked");
+  } finally {
+    config.sessionsDir = original;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("sessions: 重命名会规范化标题、持久化并出现在列表", () => {
   const original = config.sessionsDir;
   const dir = mkdtempSync(join(tmpdir(), "drawing-util-sessions-"));

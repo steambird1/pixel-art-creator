@@ -1,5 +1,13 @@
 ﻿import { VALID_CHARS } from "./palette.js";
-import { MAX_DIM as LIMIT_DIM } from "./limits.js";
+import { MAX_DIM as LIMIT_DIM, TILE_SIZE } from "./limits.js";
+import {
+  parseD4Rotation,
+  parseUserFlip,
+  transformGrid,
+  userTransformToD4,
+  type D4Rotation,
+  type UserFlip,
+} from "./symmetry.js";
 import {
   PALETTE_SLOT_COUNT,
   PRESET_PALETTES,
@@ -59,8 +67,11 @@ const OP_NAMES = [
   "bg",
   "background",
   "rect",
+  "rectt",
   "frame",
+  "framet",
   "outline",
+  "pattern",
   "line",
   "hline",
   "vline",
@@ -83,7 +94,7 @@ export function looksLikeDSL(text: string): boolean {
 function looksLikeDSLBody(body: string): boolean {
   return (
     /^\s*(?:size|canvas)\s*:?\s*\d{1,3}\s*(?:[x*×]\s*|\s+)\d{1,3}\b/im.test(body) ||
-    /^\s*(?:bg|background|rect|frame|outline|line|hline|vline|pixel|fill|ellipse|circle|mirror)\b/im.test(
+    /^\s*(?:bg|background|rect|rectt|frame|framet|outline|pattern|line|hline|vline|pixel|fill|ellipse|circle|mirror)\b/im.test(
       body,
     )
   );
@@ -185,7 +196,7 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
     const op = (tokens[0] || "").toLowerCase().replace(/:$/, "");
     if (!OP_NAMES.includes(op)) {
       throw new DslError(
-        `第 ${lineNo} 行：未知指令 "${tokens[0]}"。可用：size/bg/rect/frame/line/hline/vline/pixel/fill/ellipse/circle/mirror/palette`,
+        `第 ${lineNo} 行：未知指令 "${tokens[0]}"。可用：size/bg/rect/rectt/frame/framet/pattern/line/hline/vline/pixel/fill/ellipse/circle/mirror/palette`,
       );
     }
 
@@ -248,6 +259,21 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
         break;
       }
 
+      case "rectt": {
+        const { tx, ty, tw, th } = tileRectArgs(tokens, lineNo, width, height);
+        const c = colorToken(tokens[5], lineNo);
+        const x = tx * TILE_SIZE;
+        const y = ty * TILE_SIZE;
+        const w = tw * TILE_SIZE;
+        const h = th * TILE_SIZE;
+        for (let py = y; py < y + h; py++) {
+          for (let px = x; px < x + w; px++) rows[py][px] = c;
+        }
+        canonicalOps.push(`rectt ${tx} ${ty} ${tw} ${th} ${c}`);
+        shapeOpCount++;
+        break;
+      }
+
       case "frame":
       case "outline": {
         const { x, y, w, h } = rectArgs(tokens, lineNo, width, height);
@@ -261,6 +287,26 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
           rows[py][x + w - 1] = c;
         }
         canonicalOps.push(`frame ${x} ${y} ${w} ${h} ${c}`);
+        shapeOpCount++;
+        break;
+      }
+
+      case "framet": {
+        const { tx, ty, tw, th } = tileRectArgs(tokens, lineNo, width, height);
+        const c = colorToken(tokens[5], lineNo);
+        const x = tx * TILE_SIZE;
+        const y = ty * TILE_SIZE;
+        const w = tw * TILE_SIZE;
+        const h = th * TILE_SIZE;
+        for (let px = x; px < x + w; px++) {
+          rows[y][px] = c;
+          rows[y + h - 1][px] = c;
+        }
+        for (let py = y; py < y + h; py++) {
+          rows[py][x] = c;
+          rows[py][x + w - 1] = c;
+        }
+        canonicalOps.push(`framet ${tx} ${ty} ${tw} ${th} ${c}`);
         shapeOpCount++;
         break;
       }
@@ -380,6 +426,52 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
           drawEllipse(rows, x, y, size, size, c);
         }
         canonicalOps.push(`circle ${cx} ${cy} ${r} ${c}`);
+        shapeOpCount++;
+        break;
+      }
+
+      case "pattern": {
+        const {
+          tx, ty, tw, th, sx, sy, rot, flip,
+        } = patternArgs(tokens, lineNo);
+        const sw = tw * TILE_SIZE;
+        const sh = th * TILE_SIZE;
+        const sx0 = sx * TILE_SIZE;
+        const sy0 = sy * TILE_SIZE;
+        if (sx < 0 || sy < 0 || sx0 + sw > width || sy0 + sh > height) {
+          throw new DslError(
+            `第 ${lineNo} 行：pattern 源区域 tile(${sx},${sy}) ${tw}×${th} 超出 ${width}×${height} 画布`,
+          );
+        }
+
+        // 90/270 旋转会交换宽高：源块必须是正方形
+        if ((rot === 90 || rot === 270) && tw !== th) {
+          throw new DslError(
+            `第 ${lineNo} 行：pattern 使用 rot=${rot} 时源块必须是正方形（当前 ${tw}×${th}）`,
+          );
+        }
+        const destW = rot === 90 || rot === 270 ? sh : sw;
+        const destH = rot === 90 || rot === 270 ? sw : sh;
+        const dx0 = tx * TILE_SIZE;
+        const dy0 = ty * TILE_SIZE;
+        if (tx < 0 || ty < 0 || dx0 + destW > width || dy0 + destH > height) {
+          throw new DslError(
+            `第 ${lineNo} 行：pattern 目标区域 tile(${tx},${ty}) ${destW / TILE_SIZE}×${destH / TILE_SIZE} 超出 ${width}×${height} 画布`,
+          );
+        }
+
+        // 先快照源块，重叠拷贝不会产生拖影
+        const block = readBlock(rows, sx0, sy0, sw, sh);
+        const transformed = transformGrid(block, userTransformToD4(rot, flip));
+        writeBlock(rows, dx0, dy0, transformed);
+
+        const opts = [
+          rot !== 0 ? `rot=${rot}` : "",
+          flip !== "none" ? `flip=${flip}` : "",
+        ].filter(Boolean).join(" ");
+        canonicalOps.push(
+          `pattern ${tx} ${ty} ${tw} ${th} ${sx} ${sy}${opts ? ` ${opts}` : ""}`,
+        );
         shapeOpCount++;
         break;
       }
@@ -510,6 +602,100 @@ function rectArgs(
     throw new DslError(`第 ${lineNo} 行：${tokens[0]} 超出 ${width}×${height} 画布`);
   }
   return { x, y, w, h };
+}
+
+function tileRectArgs(
+  tokens: string[],
+  lineNo: number,
+  width: number,
+  height: number,
+): { tx: number; ty: number; tw: number; th: number } {
+  if (tokens.length !== 6) {
+    throw new DslError(`第 ${lineNo} 行：${tokens[0]} 需要 tx ty 宽 高 颜色 五个参数（tile 单位）`);
+  }
+  const tx = intToken(tokens[1], lineNo, "tx");
+  const ty = intToken(tokens[2], lineNo, "ty");
+  const tw = intToken(tokens[3], lineNo, "宽度（tile）");
+  const th = intToken(tokens[4], lineNo, "高度（tile）");
+  if (tw <= 0 || th <= 0) throw new DslError(`第 ${lineNo} 行：tile 宽高必须为正数`);
+  const x = tx * TILE_SIZE;
+  const y = ty * TILE_SIZE;
+  const w = tw * TILE_SIZE;
+  const h = th * TILE_SIZE;
+  if (tx < 0 || ty < 0 || x + w > width || y + h > height) {
+    throw new DslError(
+      `第 ${lineNo} 行：${tokens[0]} 超出 ${width}×${height} 画布` +
+        (width % TILE_SIZE || height % TILE_SIZE
+          ? `（画布不是 ${TILE_SIZE} 的整数倍，边缘请用像素指令）`
+          : ""),
+    );
+  }
+  return { tx, ty, tw, th };
+}
+
+function patternArgs(
+  tokens: string[],
+  lineNo: number,
+): {
+  tx: number; ty: number; tw: number; th: number;
+  sx: number; sy: number; rot: D4Rotation; flip: UserFlip;
+} {
+  if (tokens.length < 7) {
+    throw new DslError(
+      `第 ${lineNo} 行：pattern 需要 tx ty tw th sx sy（tile 单位），可选 rot=0|90|180|270 flip=none|x|y|xy`,
+    );
+  }
+  const tx = intToken(tokens[1], lineNo, "tx");
+  const ty = intToken(tokens[2], lineNo, "ty");
+  const tw = intToken(tokens[3], lineNo, "tw");
+  const th = intToken(tokens[4], lineNo, "th");
+  const sx = intToken(tokens[5], lineNo, "sx");
+  const sy = intToken(tokens[6], lineNo, "sy");
+  if (tw <= 0 || th <= 0) throw new DslError(`第 ${lineNo} 行：pattern 源块宽高必须为正数`);
+
+  let rot: D4Rotation = 0;
+  let flip: UserFlip = "none";
+  for (const tok of tokens.slice(7)) {
+    const m = /^([a-zA-Z]+)[=:](.+)$/.exec(tok);
+    if (!m) {
+      throw new DslError(`第 ${lineNo} 行：pattern 选项 "${tok}" 格式应为 rot=90 或 flip=x`);
+    }
+    const key = m[1].toLowerCase();
+    const value = m[2];
+    if (key === "rot") {
+      const parsed = parseD4Rotation(value);
+      if (parsed === null) {
+        throw new DslError(`第 ${lineNo} 行：pattern rot 只能是 0/90/180/270，收到 "${value}"`);
+      }
+      rot = parsed;
+    } else if (key === "flip") {
+      const parsed = parseUserFlip(value);
+      if (!parsed) {
+        throw new DslError(`第 ${lineNo} 行：pattern flip 只能是 none/x/y/xy，收到 "${value}"`);
+      }
+      flip = parsed;
+    } else {
+      throw new DslError(`第 ${lineNo} 行：pattern 未知选项 "${key}"（可用 rot / flip）`);
+    }
+  }
+  if (tx < 0 || ty < 0 || sx < 0 || sy < 0) {
+    throw new DslError(`第 ${lineNo} 行：pattern 的 tile 坐标不能为负`);
+  }
+  return { tx, ty, tw, th, sx, sy, rot, flip };
+}
+
+function readBlock(rows: string[][], x: number, y: number, w: number, h: number): Grid {
+  return {
+    rows: rows.slice(y, y + h).map((row) => row.slice(x, x + w)),
+  };
+}
+
+function writeBlock(rows: string[][], x: number, y: number, block: Grid): void {
+  for (let by = 0; by < block.rows.length; by++) {
+    for (let bx = 0; bx < block.rows[by].length; bx++) {
+      rows[y + by][x + bx] = block.rows[by][bx];
+    }
+  }
 }
 
 function assertPoint(x: number, y: number, width: number, height: number, lineNo: number): void {

@@ -23,7 +23,12 @@ export function isGenerationMode(v: unknown): v is GenerationMode {
 }
 
 export function defaultSettings(): SessionSettings {
-  return { mode: "auto", costLimit: config.defaultCostLimit, palette: clonePalette(DEFAULT_PALETTE) };
+  return {
+    mode: "auto",
+    costLimit: config.defaultCostLimit,
+    palette: clonePalette(DEFAULT_PALETTE),
+    jsMode: "baked",
+  };
 }
 
 /** 会话名称最大长度（字符） */
@@ -59,6 +64,7 @@ function normalizeSession(raw: any): SessionState {
       mode: isGenerationMode(settings.mode) ? settings.mode : "auto",
       costLimit: Number.isFinite(costLimit) && costLimit >= 0 ? costLimit : config.defaultCostLimit,
       palette: resolvePalette(settings.palette),
+      jsMode: settings.jsMode === "compact" ? "compact" : "baked",
     },
     ...(Array.isArray(raw.pendingUserEditNotices)
       ? { pendingUserEditNotices: raw.pendingUserEditNotices.filter((x: unknown) => typeof x === "string") }
@@ -82,6 +88,7 @@ export function createSession(settings?: Partial<SessionSettings>): SessionState
           ? (settings!.costLimit as number)
           : base.costLimit,
       palette: resolvePalette(settings?.palette),
+      jsMode: settings?.jsMode === "compact" ? "compact" : "baked",
     },
   };
   saveSession(s);

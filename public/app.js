@@ -14,12 +14,14 @@ const state = {
   sessionId: null,
   session: null,   // SessionState
   viewTurn: null,  // 当前查看的 TurnRecord
+  currentCode: "", // 当前代码面板显示的 JS（baked 或 compact）
   palettes: [],    // 预设调色板
   tilePlan: null,  // 当前轮的智能合并计划
   busy: false,
   dslEditing: false, // 是否正在编辑 DSL（避免误发消息丢失修改）
   dslApplying: false, // 应用 DSL 修改的请求是否进行中
   manualDslApplying: false, // 手动创建/应用 DSL 的请求是否进行中
+  manualDslDirty: false, // 手动 DSL 是否有未应用的修改（面板可见 ≠ 有修改）
   sizeUnit: "px",  // 画布输入单位：px / tile
   lastSize: { width: 16, height: 16 }, // 最近一次有效的像素尺寸
 };
@@ -75,6 +77,7 @@ function loadPrefs() {
   try {
     const p = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
     if (["chat", "auto", "deep"].includes(p.mode)) $("mode").value = p.mode;
+    if (["baked", "compact"].includes(p.jsMode)) $("jsMode").value = p.jsMode;
     if (Number.isFinite(Number(p.costLimit)) && Number(p.costLimit) >= 0) {
       $("costLimit").value = Number(p.costLimit);
     }
@@ -99,6 +102,7 @@ function savePrefs() {
       PREFS_KEY,
       JSON.stringify({
         mode: $("mode").value,
+        jsMode: $("jsMode").value,
         costLimit: Number($("costLimit").value),
         sizeUnit: currentSizeUnit(),
         sizeWidth: state.lastSize.width,
@@ -358,7 +362,11 @@ async function refreshSessionList(selectId) {
   if (sessions.length === 0) {
     const { session } = await api("/api/session", {
       method: "POST",
-      body: { mode: $("mode").value, costLimit: Number($("costLimit").value) },
+      body: {
+        mode: $("mode").value,
+        costLimit: Number($("costLimit").value),
+        jsMode: $("jsMode").value,
+      },
     });
     await refreshSessionList(session.id);
     return session.id;
@@ -379,6 +387,7 @@ async function openSession(id) {
 
   const settings = session.settings ?? { mode: "auto", costLimit: 0.5 };
   $("mode").value = ["chat", "auto", "deep"].includes(settings.mode) ? settings.mode : "auto";
+  $("jsMode").value = settings.jsMode === "compact" ? "compact" : "baked";
   $("costLimit").value = Number.isFinite(Number(settings.costLimit)) ? Number(settings.costLimit) : 0.5;
   setPaletteControls();
   $("paletteVariants").innerHTML = "";
@@ -391,14 +400,21 @@ async function openSession(id) {
   // 打开会话时把 UI 尺寸同步到最后一轮；新会话保留本地偏好
   if (last) setSizeInputs(last.width, last.height);
   updateSizeHint();
+  // 空会话：重置“手动编辑 DSL”编辑器，避免残留上一个会话的 DSL
+  if (!last) resetManualDslEditor();
   showTurn(last);
 }
 
 async function newSession() {
   const { session } = await api("/api/session", {
     method: "POST",
-    body: { mode: $("mode").value, costLimit: Number($("costLimit").value) },
+    body: {
+      mode: $("mode").value,
+      costLimit: Number($("costLimit").value),
+      jsMode: $("jsMode").value,
+    },
   });
+  resetManualDslEditor();
   await refreshSessionList(session.id);
   await openSession(session.id);
   scrollChatToBottom();
@@ -695,6 +711,48 @@ function setDslEditMode(editing) {
   $("dslError").textContent = "";
 }
 
+function setJsCode(turn, code, mode) {
+  state.currentCode = code || "";
+  $("codePre").textContent = state.currentCode;
+  const n = state.currentCode ? state.currentCode.split("\n").length : 0;
+  const label = mode === "compact" ? "紧凑 rot/flip" : "纯 img";
+  const summary = $("codeBox").querySelector("summary");
+  if (summary) summary.textContent = `JavaScript 代码 · ${n} 行 · ${label}（点击展开）`;
+}
+
+/** 代码面板按当前 jsMode 显示；紧凑模式按需向后端请求，不落盘 */
+async function renderJsCode(turn) {
+  if (!turn || !state.sessionId) return;
+  const mode = $("jsMode").value === "compact" ? "compact" : "baked";
+  if (mode === "baked") {
+    if (state.viewTurn === turn) setJsCode(turn, turn.code || "", "baked");
+    return;
+  }
+  if (turn._compactCode && turn._compactCodeSource === turn.code) {
+    if (state.viewTurn === turn) setJsCode(turn, turn._compactCode, "compact");
+    return;
+  }
+  if (state.viewTurn === turn) {
+    $("codePre").textContent = "正在生成紧凑源码…";
+    const summary = $("codeBox").querySelector("summary");
+    if (summary) summary.textContent = "JavaScript 代码 · 紧凑源码生成中…（点击展开）";
+  }
+  try {
+    const source = turn.code;
+    const data = await api(`/api/session/${state.sessionId}/turn/${turn.index}/js?mode=compact`);
+    turn._compactCode = data.code || "";
+    turn._compactCodeSource = source;
+    if (state.viewTurn === turn && $("jsMode").value === "compact") {
+      setJsCode(turn, turn._compactCode, "compact");
+    }
+  } catch (e) {
+    if (state.viewTurn === turn && $("jsMode").value === "compact") {
+      setJsCode(turn, turn.code || "", "baked");
+      $("codePre").textContent = `${turn.code || ""}\n\n// 紧凑源码生成失败：${e.message}`;
+    }
+  }
+}
+
 function showTurn(turn) {
   state.viewTurn = turn;
   const has = !!turn;
@@ -709,16 +767,30 @@ function showTurn(turn) {
   $("dslBox").hidden = !has || !turn?.dsl;
   if (!has) {
     setDslEditMode(false);
+    state.currentCode = "";
     $("turnTitle").textContent = "尚未生成";
     $("turnMeta").textContent = "";
     $("tileInfo").hidden = true;
     $("tileBox").hidden = true;
+    state.tilePlan = null;
+    $("tileGroups").innerHTML = "";
+    $("tilePlanGroups").innerHTML = "";
+    $("tilePlanStats").textContent = "";
     $("groupVariants").hidden = true;
     $("groupVariants").innerHTML = "";
+    // 清空上一轮的图像 / 代码 / DSL，避免新建会话时残留
+    $("previewImg").removeAttribute("src");
+    $("downloadBtn").removeAttribute("href");
+    $("codePre").textContent = "";
+    $("dslPre").textContent = "";
+    $("dslEditArea").value = "";
     setupManualDsl();
     return;
   }
   $("manualDslBox").hidden = true;
+  state.manualDslDirty = false;
+  $("codeBox").open = false;
+  $("codePre").textContent = "";
   const info = groupInfoFor(turn);
   $("previewImg").src = turn.imageData || turnImageUrl(turn);
   $("turnTitle").textContent = turnDisplayLabel(turn, info);
@@ -735,13 +807,13 @@ function showTurn(turn) {
 
   $("downloadBtn").href = turnImageUrl(turn);
   $("downloadBtn").download = `turn_${String(turn.index).padStart(3, "0")}.png`;
-  $("codePre").textContent = turn.code || "";
-  const codeSummary = $("codeBox").querySelector("summary");
-  if (codeSummary) {
-    const n = turn.code ? turn.code.split("\n").length : 0;
-    codeSummary.textContent = `JavaScript 代码 · ${n} 行（点击展开）`;
+  if ($("jsMode").value === "compact") {
+    // 先给复制按钮一个可用的兜底（纯 img），随后异步替换为紧凑源码
+    state.currentCode = turn.code || "";
+    void renderJsCode(turn);
+  } else {
+    setJsCode(turn, turn.code || "", "baked");
   }
-  $("codeBox").open = false;
 
   $("dslPre").textContent = turn.dsl || "";
   $("dslBox").hidden = !turn.dsl;
@@ -799,8 +871,13 @@ function renderTileInfo(turn) {
     : turn.merged
       ? " · 已手动合并"
       : "";
+  const d4 = Number.isFinite(ts.uniqueD4) ? ts.uniqueD4 : null;
+  const d4Info = d4 !== null && d4 < ts.unique
+    ? ` · 紧凑 ${d4} img 字面量（可省 ${ts.unique - d4}）`
+    : "";
   info.textContent =
     `${ts.total} tiles · ${ts.unique} unique · ${ts.reused} reused` +
+    d4Info +
     (ts.nearGroups.length ? ` · ${ts.nearGroups.length} 组相似` : "") +
     mergeInfo;
   box.hidden = false;
@@ -1276,8 +1353,12 @@ async function send(text, opts = {}) {
     alert("请先保存或取消 DSL 编辑，再发送新消息。");
     return;
   }
-  if (!$("manualDslBox").hidden) {
-    alert("请先应用或完成手动 DSL 编辑，再发送新消息。");
+  if (state.manualDslApplying) {
+    alert("正在应用手动 DSL，请稍候…");
+    return;
+  }
+  if (state.manualDslDirty) {
+    alert("手动 DSL 有未应用的修改，请先点击「创建 / 应用」或清空后再发送。");
     return;
   }
   const targetSize = readTargetSize();
@@ -1486,11 +1567,18 @@ function manualDslTemplate() {
   );
 }
 
+function resetManualDslEditor() {
+  $("manualDslArea").value = manualDslTemplate();
+  state.manualDslDirty = false;
+  $("manualDslError").hidden = true;
+  $("manualDslError").textContent = "";
+}
+
 function setupManualDsl() {
   const box = $("manualDslBox");
   box.hidden = false;
   const area = $("manualDslArea");
-  if (!area.value.trim()) area.value = manualDslTemplate();
+  if (!area.value.trim()) resetManualDslEditor();
   $("manualDslError").hidden = true;
   $("manualDslError").textContent = "";
 }
@@ -1520,6 +1608,7 @@ async function applyManualDsl() {
         ...(targetSize ? { size: targetSize } : {}),
       },
     });
+    state.manualDslDirty = false;
     await openSession(state.sessionId);
     const idx = data.turn?.index;
     const updated = Number.isFinite(idx) ? state.session.turns.find((t) => t.index === idx) : null;
@@ -1617,8 +1706,12 @@ $("composer").addEventListener("submit", (ev) => {
     alert("请先保存或取消 DSL 编辑，再发送新消息。");
     return;
   }
-  if (!$("manualDslBox").hidden) {
-    alert("请先应用或完成手动 DSL 编辑，再发送新消息。");
+  if (state.manualDslApplying) {
+    alert("正在应用手动 DSL，请稍候…");
+    return;
+  }
+  if (state.manualDslDirty) {
+    alert("手动 DSL 有未应用的修改，请先点击「创建 / 应用」或清空后再发送。");
     return;
   }
   $("input").value = "";
@@ -1645,6 +1738,8 @@ $("backBtn").addEventListener("click", backToThisTurn);
 
 $("manualDslSaveBtn").addEventListener("click", applyManualDsl);
 $("manualDslArea").addEventListener("input", () => {
+  // 面板可见不代表有修改；只有用户真正输入了内容才阻止发送
+  state.manualDslDirty = $("manualDslArea").value.trim() !== "";
   $("manualDslError").hidden = true;
   $("manualDslError").textContent = "";
 });
@@ -1752,7 +1847,7 @@ async function writeClipboard(text) {
 async function copyJavaScript(button, label) {
   if (!state.viewTurn) return;
   try {
-    await writeClipboard(state.viewTurn.code || "");
+    await writeClipboard(state.currentCode || state.viewTurn.code || "");
     button.textContent = "✅ 已复制";
   } catch {
     button.textContent = "复制失败";
@@ -1779,6 +1874,25 @@ $("mode").addEventListener("change", async () => {
   } catch (e) {
     alert(`保存模式失败：${e.message}`);
   }
+});
+
+$("jsMode").addEventListener("change", async () => {
+  savePrefs();
+  try {
+    await saveSettings({ jsMode: $("jsMode").value });
+  } catch (e) {
+    alert(`保存源码模式失败：${e.message}`);
+  }
+  if (state.viewTurn) void renderJsCode(state.viewTurn);
+  $("chat").appendChild(
+    bubble(
+      "hint",
+      $("jsMode").value === "compact"
+        ? "源码模式已切换为紧凑：旋转/翻转等价的 tile 会用一个 img + rotated()/flipX() 表示（运行时 tileset 不变）。"
+        : "源码模式已切换为纯 img（默认）：每个唯一 tile 都输出独立 img，与旧版完全兼容。",
+    ),
+  );
+  scrollChatToBottom();
 });
 
 $("costLimit").addEventListener("change", async () => {

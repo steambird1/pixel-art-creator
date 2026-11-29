@@ -24,6 +24,7 @@ import { EMPTY_USAGE } from "./pricing.js";
 import { tracePNG } from "./trace.js";
 import {
   toJs,
+  isJsOutputMode,
   parsedToGrid,
   splitGridToTiles,
   mergeTilesInLayout,
@@ -343,11 +344,15 @@ function previewScaleFor(width: number, height: number, scale: number | undefine
 }
 
 app.post("/api/session", (req, res) => {
-  const { mode, costLimit } = req.body ?? {};
+  const { mode, costLimit, jsMode } = req.body ?? {};
+  if (jsMode !== undefined && !isJsOutputMode(jsMode)) {
+    return res.status(400).json({ error: "jsMode 必须是 baked / compact" });
+  }
   res.json({
     session: createSession({
       mode: isGenerationMode(mode) ? mode : undefined,
       costLimit: Number.isFinite(Number(costLimit)) ? Number(costLimit) : undefined,
+      ...(jsMode !== undefined ? { jsMode } : {}),
     }),
   });
 });
@@ -405,7 +410,7 @@ app.delete("/api/session/:id", (req, res) => {
 app.post("/api/session/:id/settings", (req, res) => {
   const s = loadSession(req.params.id);
   if (!s) return res.status(404).json({ error: "会话不存在" });
-  const { mode, costLimit } = req.body ?? {};
+  const { mode, costLimit, jsMode } = req.body ?? {};
 
   if (mode !== undefined) {
     if (!isGenerationMode(mode)) return res.status(400).json({ error: "mode 必须是 chat / auto / deep" });
@@ -415,6 +420,12 @@ app.post("/api/session/:id/settings", (req, res) => {
     const v = Number(costLimit);
     if (!Number.isFinite(v) || v < 0) return res.status(400).json({ error: "costLimit 必须是非负数（元）" });
     s.settings.costLimit = v;
+  }
+  if (jsMode !== undefined) {
+    if (!isJsOutputMode(jsMode)) {
+      return res.status(400).json({ error: "jsMode 必须是 baked / compact" });
+    }
+    s.settings.jsMode = jsMode;
   }
   saveSession(s);
   res.json({ session: s });
@@ -595,6 +606,37 @@ app.post("/api/session/:id/turn/:index/palette-preview", (req, res) => {
     previewScale: scale,
     current: turn.palette?.name ?? sessionPalette(s).name,
   });
+});
+
+/**
+ * 读取某一轮的 JS 主产物：
+ * - baked（默认）：直接返回保存的纯 img / CombinedTiles（与旧版完全兼容）
+ * - compact：按 D4 等价类只输出一个 img 字面量，其余用 rotated()/flipX() 派生（仅减少代码量）
+ * 不写盘、不改写轮次；turn.code 始终保存 baked 版本，保证旧解析器/合并/调色板重渲染兼容。
+ */
+app.get("/api/session/:id/turn/:index/js", (req, res) => {
+  const s = loadSession(req.params.id);
+  if (!s) return res.status(404).json({ error: "会话不存在" });
+  const turn = s.turns.find((t) => t.index === Number(req.params.index));
+  if (!turn) return res.status(404).json({ error: "该轮不存在" });
+
+  const mode = req.query.mode === "compact" ? "compact" : "baked";
+  if (mode === "baked") {
+    return res.json({ mode, code: turn.code, tileStats: turn.tileStats ?? null });
+  }
+
+  let parsed: ParseResult;
+  try {
+    parsed = parseAIOutput(turn.code, { width: turn.width, height: turn.height });
+  } catch (e) {
+    return res.status(400).json({
+      error: `无法解析当前轮代码以生成紧凑源码：${e instanceof Error ? e.message : String(e)}`,
+    });
+  }
+  const palette = resolvePalette(turn.palette ?? s.settings.palette);
+  const js = toJs(parsed, palette, { mode: "compact" });
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ mode, code: js.code, tileStats: js.tileStats ?? turn.tileStats ?? null });
 });
 
 /** 本地精确描摹：上传 PNG，后端量化成像素网格，不调用模型 */

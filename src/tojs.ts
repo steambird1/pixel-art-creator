@@ -1,8 +1,17 @@
 import { TILE_SIZE } from "./limits.js";
 import { DEFAULT_PALETTE, type Palette } from "./palettes.js";
 import { combineTiles } from "./render.js";
+import {
+  d4Key,
+  d4OrbitCount,
+  d4TransformExpr,
+  d4TransformLabel,
+  findD4Transform,
+  gridKey,
+  isSquareGrid,
+} from "./symmetry.js";
 import { DEFAULT_MERGE_EPSILON, buildMergePlan } from "./tilesim.js";
-import type { Grid, ParseResult, TileNearGroup, TileStats } from "./types.js";
+import type { Grid, JsOutputMode, ParseResult, TileNearGroup, TileStats } from "./types.js";
 
 export interface TileLayout {
   tilesX: number;
@@ -28,24 +37,29 @@ export interface GridDiffStats {
   bounds: { x: number; y: number; w: number; h: number };
 }
 
-function gridKey(grid: Grid): string {
-  return grid.rows.map((row) => row.join("")).join("\n");
-}
-
 function usageCounts(layout: number[], uniqueCount: number): number[] {
   const usage = Array<number>(uniqueCount).fill(0);
   for (const idx of layout) usage[idx]++;
   return usage;
 }
 
-function statsFor(unique: Grid[], layout: number[], palette: Palette): TileStats {
+function statsFor(
+  unique: Grid[],
+  layout: number[],
+  palette: Palette,
+  compactApplied: boolean,
+): TileStats {
   const plan = buildMergePlan(unique, layout, palette, DEFAULT_MERGE_EPSILON);
+  const uniqueD4 = d4OrbitCount(unique) ?? unique.length;
   return {
     total: layout.length,
     unique: unique.length,
     reused: Math.max(0, layout.length - unique.length),
     nearGroups: plan.groups,
     epsilon: plan.epsilon,
+    uniqueD4,
+    imgLiterals: compactApplied ? uniqueD4 : unique.length,
+    savedLiterals: Math.max(0, unique.length - uniqueD4),
   };
 }
 
@@ -108,8 +122,22 @@ function imgCode(name: string, grid: Grid): string {
   return [`const ${name} = img\``, ...gridLines(grid), "`;"].join("\n");
 }
 
-function generateJs(layout: TileLayout): string {
-  const { unique, layout: refs, tilesX, tilesY } = layout;
+function combinedRows(layout: TileLayout): string {
+  const { layout: refs, tilesX, tilesY } = layout;
+  const rows: string[] = [];
+  for (let ty = 0; ty < tilesY; ty++) {
+    const row = refs
+      .slice(ty * tilesX, (ty + 1) * tilesX)
+      .map((idx) => `tile${idx + 1}`)
+      .join(", ");
+    rows.push(`  ${row},`);
+  }
+  return `export const result = new CombinedTiles([\n${rows.join("\n")}\n], ${tilesX}, ${tilesY});`;
+}
+
+/** 默认模式：每个唯一 tile 都输出独立的 img 字面量（旧版兼容） */
+function generateBaked(layout: TileLayout): string {
+  const { unique, layout: refs } = layout;
   if (unique.length === 1 && refs.length === 1) {
     return `export const result = img\`\n${gridLines(unique[0]).join("\n")}\n\`;`;
   }
@@ -120,37 +148,135 @@ function generateJs(layout: TileLayout): string {
     parts.push(`// tile${i + 1}: used ${usage[i]} time${usage[i] === 1 ? "" : "s"}`);
     parts.push(imgCode(`tile${i + 1}`, tile));
   });
-
-  const rows: string[] = [];
-  for (let ty = 0; ty < tilesY; ty++) {
-    const row = refs
-      .slice(ty * tilesX, (ty + 1) * tilesX)
-      .map((idx) => `tile${idx + 1}`)
-      .join(", ");
-    rows.push(`  ${row},`);
-  }
-  parts.push(
-    `export const result = new CombinedTiles([\n${rows.join("\n")}\n], ${tilesX}, ${tilesY});`,
-  );
+  parts.push(combinedRows(layout));
   return parts.join("\n\n");
 }
 
+interface CompactGroup {
+  canonical: number;
+  members: number[];
+}
+
+/** 按 D4 等价类分组；非正方形 tile 返回 null（回退纯 img） */
+function compactGroups(unique: Grid[], usage: number[]): CompactGroup[] | null {
+  if (!unique.length) return [];
+  if (!unique.every(isSquareGrid)) return null;
+
+  const buckets = new Map<string, number[]>();
+  unique.forEach((grid, i) => {
+    const key = d4Key(grid);
+    const list = buckets.get(key);
+    if (list) list.push(i);
+    else buckets.set(key, [i]);
+  });
+
+  const groups: CompactGroup[] = [];
+  for (const ids of buckets.values()) {
+    // 代表取使用次数最多者；tie 取最小下标
+    let canonical = ids[0];
+    for (const i of ids) {
+      if (usage[i] > usage[canonical] || (usage[i] === usage[canonical] && i < canonical)) {
+        canonical = i;
+      }
+    }
+    groups.push({
+      canonical,
+      members: ids.filter((i) => i !== canonical).sort((a, b) => a - b),
+    });
+  }
+  groups.sort((a, b) => a.canonical - b.canonical);
+  return groups;
+}
+
+/**
+ * 紧凑模式：每个 D4 等价类只输出一个 img 字面量，其余用 rotated()/flipX() 派生。
+ * 只减少源码字面量；运行时 tileset 仍按像素去重（MakeCode tilemap 无变换位）。
+ */
+function generateCompact(layout: TileLayout): string | null {
+  const { unique, layout: refs } = layout;
+  if (unique.length === 1 && refs.length === 1) {
+    return `export const result = img\`\n${gridLines(unique[0]).join("\n")}\n\`;`;
+  }
+
+  const usage = usageCounts(refs, unique.length);
+  const groups = compactGroups(unique, usage);
+  if (!groups) return null;
+
+  const variants = new Map<number, { canonical: number; expr: string; label: string }>();
+  let needsFlip = false;
+  for (const group of groups) {
+    for (const member of group.members) {
+      const transform = findD4Transform(unique[group.canonical], unique[member]);
+      if (!transform) return null;
+      if (transform.flipX) needsFlip = true;
+      variants.set(member, {
+        canonical: group.canonical,
+        expr: d4TransformExpr(`tile${group.canonical + 1}`, transform),
+        label: d4TransformLabel(transform),
+      });
+    }
+  }
+
+  const parts: string[] = [];
+  if (needsFlip) {
+    parts.push("function __flipX(im) { const t = im.clone(); t.flipX(); return t; }");
+  }
+  for (const group of groups) {
+    const canonical = group.canonical;
+    parts.push(
+      `// tile${canonical + 1}: used ${usage[canonical]} time${usage[canonical] === 1 ? "" : "s"} (canonical)`,
+    );
+    parts.push(imgCode(`tile${canonical + 1}`, unique[canonical]));
+    for (const member of group.members) {
+      const v = variants.get(member)!;
+      parts.push(
+        `// tile${member + 1}: ${v.label} of tile${v.canonical + 1}, used ${usage[member]} time${usage[member] === 1 ? "" : "s"}`,
+      );
+      parts.push(`const tile${member + 1} = ${v.expr};`);
+    }
+  }
+  parts.push(combinedRows(layout));
+  return parts.join("\n\n");
+}
+
+function generateJs(
+  layout: TileLayout,
+  mode: JsOutputMode,
+): { code: string; compactApplied: boolean } {
+  if (mode === "compact") {
+    const compact = generateCompact(layout);
+    if (compact) return { code: compact, compactApplied: true };
+  }
+  return { code: generateBaked(layout), compactApplied: false };
+}
+
+export function isJsOutputMode(value: unknown): value is JsOutputMode {
+  return value === "baked" || value === "compact";
+}
+
 /** 从一个解析结果生成“旧版 JavaScript 程序”主产物 */
-export function toJs(result: ParseResult, palette: Palette = DEFAULT_PALETTE): JsArtifact {
+export function toJs(
+  result: ParseResult,
+  palette: Palette = DEFAULT_PALETTE,
+  options: { mode?: JsOutputMode } = {},
+): JsArtifact {
+  const mode: JsOutputMode = options.mode === "compact" ? "compact" : "baked";
   if (result.kind === "tiles") {
     const layout = layoutFromTiles(result.tiles, result.width, result.height);
+    const generated = generateJs(layout, mode);
     return {
-      code: generateJs(layout),
-      tileStats: statsFor(layout.unique, layout.layout, palette),
+      code: generated.code,
+      tileStats: statsFor(layout.unique, layout.layout, palette, generated.compactApplied),
       layout,
     };
   }
 
   const layout = splitGridToTiles(result.grid);
   if (layout) {
+    const generated = generateJs(layout, mode);
     return {
-      code: generateJs(layout),
-      tileStats: statsFor(layout.unique, layout.layout, palette),
+      code: generated.code,
+      tileStats: statsFor(layout.unique, layout.layout, palette, generated.compactApplied),
       layout,
     };
   }
@@ -166,6 +292,9 @@ export function toJs(result: ParseResult, palette: Palette = DEFAULT_PALETTE): J
             unique: 1,
             reused: 0,
             nearGroups: [],
+            uniqueD4: 1,
+            imgLiterals: 1,
+            savedLiterals: 0,
           } satisfies TileStats,
         }
       : {}),

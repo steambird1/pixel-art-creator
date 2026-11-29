@@ -6,6 +6,7 @@ import { parseAIOutput } from "../src/parse.js";
 import { diffGrids, mergeTilesInLayout, parsedToGrid, splitGridToTiles, toJs } from "../src/tojs.js";
 import { sizeHintFrom } from "../src/validate.js";
 import { compileDSL } from "../src/dsl.js";
+import { transformGrid } from "../src/symmetry.js";
 import type { Grid } from "../src/types.js";
 
 function solidTile(ch: string): Grid {
@@ -86,6 +87,40 @@ test("toJs: 相近 tile 只提示，不自动合并；手动合并后 unique 下
   assert.equal(merged.tileStats!.reused, 3);
   assert.equal(merged.tileStats!.nearGroups.length, 0);
   assert.deepEqual(parsedToGrid(parseAIOutput(merged.code, { width: 32, height: 32 })), mergedGrid);
+});
+
+test("toJs: 默认纯 img；rotation/flip 默认不合并字面量", () => {
+  const a = nearTile("1", 1, 0, "2");
+  const b = transformGrid(a, { rot: 90, flipX: false });
+  const g = combineTiles([a, b], 2, 1);
+
+  const baked = toJs({ kind: "single", grid: g });
+  assert.ok(baked.tileStats);
+  assert.equal(baked.tileStats!.unique, 2);
+  assert.equal(baked.tileStats!.uniqueD4, 1);
+  assert.equal(baked.tileStats!.imgLiterals, 2);
+  assert.equal(baked.tileStats!.savedLiterals, 1);
+  assert.equal((baked.code.match(/const tile\d+ = img/g) ?? []).length, 2);
+  assert.doesNotMatch(baked.code, /rotated\(|__flipX/);
+
+  const compact = toJs({ kind: "single", grid: g }, undefined, { mode: "compact" });
+  assert.ok(compact.tileStats);
+  assert.equal(compact.tileStats!.unique, 2);
+  assert.equal(compact.tileStats!.uniqueD4, 1);
+  assert.equal(compact.tileStats!.imgLiterals, 1);
+  assert.equal((compact.code.match(/const tile\d+ = img/g) ?? []).length, 1);
+  assert.match(compact.code, /rotated\(90\)/);
+  // 变体只赋值一次，避免 CombinedTiles.uniqueTensors() 的引用去重失效
+  assert.equal((compact.code.match(/rotated\(90\)/g) ?? []).length, 1);
+});
+
+test("toJs: 紧凑模式用 __flipX 派生水平翻转", () => {
+  const a = nearTile("1", 1, 0, "2");
+  const b = transformGrid(a, { rot: 0, flipX: true });
+  const g = combineTiles([a, b], 2, 1);
+  const compact = toJs({ kind: "single", grid: g }, undefined, { mode: "compact" });
+  assert.match(compact.code, /function __flipX/);
+  assert.match(compact.code, /const tile\d+ = __flipX\(tile\d+\);/);
 });
 
 test("toJs: 16×16 单图 / 非 16 倍数回退为单张 img", () => {

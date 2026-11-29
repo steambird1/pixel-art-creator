@@ -41,7 +41,7 @@ export interface TileNearGroup {
 export interface TileStats {
   /** tile 总数（例如 10×8 = 80） */
   total: number;
-  /** 精确去重后的唯一 tile 数 */
+  /** 精确去重后的唯一 tile 数（像素口径，也是运行时 tileset 口径） */
   unique: number;
   /** 被复用的 tile 数 = total - unique */
   reused: number;
@@ -49,7 +49,16 @@ export interface TileStats {
   nearGroups: TileNearGroup[];
   /** 生成 nearGroups 时使用的误差阈值（加权） */
   epsilon?: number;
+  /** 旋转/翻转等价类数量（img 字面量口径；非正方形 tile 时等于 unique） */
+  uniqueD4?: number;
+  /** 当前输出模式下实际写出的 img 字面量数量 */
+  imgLiterals?: number;
+  /** 紧凑模式可节省的 img 字面量数量 = unique - uniqueD4 */
+  savedLiterals?: number;
 }
+
+/** JavaScript 主产物输出模式：纯 img（默认） / 紧凑（rot/flip 派生） */
+export type JsOutputMode = "baked" | "compact";
 
 /** 智能合并的权重配置 */
 export interface MergeWeights {
@@ -93,6 +102,8 @@ export interface SessionSettings {
   costLimit: number;
   /** 会话调色板（15 个不透明色 + 透明） */
   palette?: Palette;
+  /** JavaScript 输出模式：纯 img（默认） / 紧凑（rot/flip 派生） */
+  jsMode?: JsOutputMode;
 }
 
 export interface SessionState {
