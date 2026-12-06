@@ -59,6 +59,7 @@ export function sizeHintFrom(message: string): SizeHint | null {
 }
 
 const MAX_TILES = MAX_LEGACY_TILES;
+const MAX_FRAMES = 9;
 
 /** 非透明像素数量 */
 export function countVisible(rows: string[][]): number {
@@ -69,6 +70,28 @@ export function countVisible(rows: string[][]): number {
 
 /** 校验解析结果，返回 null 表示通过，否则返回回传给模型的错误描述 */
 export function validateResult(result: ParseResult, hint: SizeHint | null): string | null {
+  // 画面变体组：逐一校验每一帧；空帧同样拒绝
+  if (result.frames?.length) {
+    const frames = result.frames;
+    if (frames.length > MAX_FRAMES) {
+      return `画面变体帧数 ${frames.length} 超过上限 ${MAX_FRAMES}`;
+    }
+    const expW = hint?.width ?? frames[0]?.rows[0]?.length ?? 16;
+    const expH = hint?.height ?? frames[0]?.rows.length ?? 16;
+    if (expW > MAX_DIM || expH > MAX_DIM) {
+      return `画布 ${expW}×${expH} 超出上限 ${MAX_DIM}；请缩小尺寸（tile 固定 16×16，10×8 tile = 160×128）`;
+    }
+    for (let i = 0; i < frames.length; i++) {
+      const label = frames.length > 1 ? `第 ${i + 1} 帧` : "单图";
+      const err = validateGrid(frames[i].rows, expW, expH, label);
+      if (err) return err;
+      if (countVisible(frames[i].rows) === 0) {
+        return `${label} 完全是透明色（没有任何可见像素），禁止输出空帧或占位符，请实际绘制内容。`;
+      }
+    }
+    return null;
+  }
+
   if (result.kind === "single") {
     const expW = hint?.width ?? 16;
     const expH = hint?.height ?? 16;

@@ -258,6 +258,75 @@ test("dsl: 允许 # 与 // 注释（行首/行尾），不影响渲染；不把 
   assert.ok(!compileDSL("size 8 8\npixel 0 0 1").comments?.length);
 });
 
+test("dsl: 画面变体 variant 默认继承上一帧，支持 from / blank", () => {
+  const r = compileDSL([
+    "size 8 8",
+    "variant 1",
+    "rect 1 1 2 2 5",
+    "variant 2",
+    "pixel 4 4 2",
+    "variant 3 from 1",
+    "erase 1 1 1 1",
+    "variant 4 blank",
+    "pixel 0 0 1",
+  ].join("\n"));
+  assert.equal(r.frames?.length, 4);
+  const frames = r.frames!;
+  // variant 2 继承第 1 帧，并叠加自己的 pixel
+  assert.equal(frames[1].rows[1][1], "5");
+  assert.equal(frames[1].rows[4][4], "2");
+  // variant 3 from 1：不包含第 2 帧的 pixel，只擦掉第 1 帧的一格
+  assert.equal(frames[2].rows[1][1], ".");
+  assert.equal(frames[2].rows[2][2], "5");
+  assert.equal(frames[2].rows[4][4], ".");
+  // variant 4 blank：从空白开始
+  assert.equal(frames[3].rows[0][0], "1");
+  assert.equal(frames[3].rows[1][1], ".");
+  // 规范化源码可往返
+  assert.match(r.source, /variant 1\n/);
+  assert.match(r.source, /variant 3 from 1\n/);
+  const again = parseAIOutput(toCode({ kind: "single", grid: r.grid, source: r.source, frames: r.frames }));
+  assert.equal(again.frames?.length, 4);
+  assert.equal(again.frames?.[2].rows[1][1], ".");
+});
+
+test("dsl: 画面变体可以带一行共用 palette，帧数上限与错误提示", () => {
+  const r = compileDSL([
+    "size 8 8",
+    "palette gameboy",
+    "variant 1",
+    "pixel 0 0 1",
+    "variant 2",
+    "pixel 1 0 2",
+  ].join("\n"));
+  assert.equal(r.frames?.length, 2);
+  assert.equal(r.palettes?.[0].name, "gameboy");
+  assert.equal(r.source.split("\n")[1], "palette gameboy");
+
+  assert.throws(
+    () => compileDSL("size 8 8\nrect 0 0 1 1 1\nvariant 1\npixel 0 0 1"),
+    /请先写 variant 1/,
+  );
+  assert.throws(
+    () => compileDSL("size 8 8\nvariant 1\npixel 0 0 1\nvariant 3\npixel 1 0 1"),
+    /编号必须连续/,
+  );
+  assert.throws(
+    () => compileDSL("size 8 8\nvariant 1\npixel 0 0 1\nvariant 2\npalette gameboy"),
+    /palette 必须放在所有 variant 之前/,
+  );
+  assert.throws(
+    () => compileDSL("size 8 8\nvariant 1\npixel 0 0 1\nvariant 2 from 9"),
+    /引用了不存在的帧/,
+  );
+});
+
+test("dsl: 画面变体空帧会被 validate 拒绝", () => {
+  const r = compileDSL("size 8 8\nvariant 1\npixel 0 0 1\nvariant 2 blank\npixel 0 0 .");
+  const err = validateResult({ kind: "single", grid: r.grid, frames: r.frames }, { width: 8, height: 8 });
+  assert.match(err ?? "", /第 2 帧 完全是透明色/);
+});
+
 test("dsl: palette custom 的 #RRGGBB 不是注释", () => {
   const colors = Array.from({ length: 15 }, (_, i) => `#${(i * 0x111111).toString(16).padStart(6, "0")}`);
   const r = compileDSL(`size 8 8\npalette custom ${colors.join(" ")}\npixel 0 0 1`);

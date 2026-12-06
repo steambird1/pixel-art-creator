@@ -15,6 +15,8 @@ interface ParseMeta {
   format?: OutputFormat;
   /** 模型通过 `palette` 指令自行指定的调色板（组图按顺序对应每张） */
   palettes?: Palette[];
+  /** 画面变体组的多帧网格（由 DSL `variant` 指令编译得到；`grid` 为第一帧） */
+  frames?: Grid[];
   /** DSL 源码中的注释（Q1：允许用户 / AI 为 DSL 做注释；不影响渲染；仅 DSL 产物） */
   comments?: { line: number; text: string }[];
 }
@@ -162,7 +164,11 @@ export interface TurnRecord {
   palette?: Palette;
   /** 调色板来源：会话设置 / 组图里显式指定 */
   paletteSource?: "session" | "explicit";
-  /** 组图共享 id（同一轮请求生成的 N 个调色板变体） */
+  /** 组图类型：画面变体（同一调色板的多帧） / 调色板变体（同一画面多套配色） */
+  groupKind?: "frames" | "palette";
+  /** 组图内序号（1 基）：画面变体为帧号，调色板变体为第几张 */
+  variantIndex?: number;
+  /** 组图共享 id（同一轮请求生成的 N 个变体） */
   groupId?: string;
   /** 产物来源：模型生成 / 本地描摹 / 用户手动编写 DSL（未调用模型） */
   source?: "model" | "trace" | "manual";

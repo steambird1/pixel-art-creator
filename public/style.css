@@ -109,6 +109,26 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .bubble.error { align-self: flex-start; background: #3a1d22; border: 1px solid #6b2c33; color: #ffb3b3; }
 .bubble.hint { align-self: flex-start; background: transparent; border: 1px dashed var(--line); color: var(--muted); font-size: 12px; }
 .bubble .turn-link { color: var(--accent2); cursor: pointer; text-decoration: underline; }
+.group-warning {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #6b5a2c;
+  color: #ffe08a;
+  font-size: 12px;
+}
+.group-warning button {
+  padding: 2px 8px;
+  border: 1px solid #6b5a2c;
+  border-radius: 5px;
+  background: #3a311d;
+  color: #ffe08a;
+  cursor: pointer;
+  font-size: 12px;
+}
 
 /* 代码 / 思维链：可折叠，默认折叠，等宽字体 */
 .bubble.code-wrap, .bubble.reasoning-wrap {
@@ -420,6 +440,14 @@ button:disabled { opacity: .5; cursor: not-allowed; }
   margin-bottom: 6px;
 }
 .composer-opts label { display: flex; gap: 5px; align-items: center; cursor: pointer; }
+.composer-opts select {
+  background: var(--panel2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 3px 5px;
+  font: 12px/1.4 system-ui, sans-serif;
+}
 .composer-opts input[type="number"] {
   width: 52px;
   background: var(--panel2);

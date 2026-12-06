@@ -35,6 +35,11 @@ export interface DslCompileResult {
   /** `palette` 指令指定的调色板（组图按顺序对应每张） */
   palettes?: Palette[];
   /**
+   * 画面变体组：`variant` 指令编译出的多帧网格。
+   * 未使用 `variant` 时不返回；`grid` 始终等于第一帧，保持旧调用方兼容。
+   */
+  frames?: Grid[];
+  /**
    * 源码中的注释（Q1：允许用户 / AI 为 DSL 做注释，以传达意图、对齐修改）。
    * 注释不影响渲染；`#` 与 `//` 两种行首注释都支持，行尾注释也会被编译器忽略。
    */
@@ -51,6 +56,8 @@ export interface DslComment {
 
 /** 组图最多 9 张，对应最多 9 个 palette 指令 */
 const MAX_PALETTES = 9;
+/** 画面变体组最多 9 帧 */
+const MAX_VARIANTS = 9;
 
 interface SizeHint {
   width: number;
@@ -81,6 +88,8 @@ const OP_NAMES = [
   "circle",
   "mirror",
   "palette",
+  "variant",
+  "erase",
 ];
 
 /** 是否像 DSL（用于 parse 分派；宁可误判，后续编译会给出精确错误） */
@@ -166,6 +175,10 @@ function makeRows(width: number, height: number): string[][] {
   return Array.from({ length: height }, () => Array<string>(width).fill("."));
 }
 
+function cloneRows(rows: string[][]): string[][] {
+  return rows.map((row) => [...row]);
+}
+
 export function compileDSL(source: string, hint: SizeHint | null = null): DslCompileResult {
   let width = hint?.width ?? DEFAULT_DIM;
   let height = hint?.height ?? DEFAULT_DIM;
@@ -178,6 +191,19 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
   const palettes: Palette[] = [];
   const comments: DslComment[] = [];
   let shapeOpCount = 0;
+  /** 画面变体：variant 只是“切帧 + 继承”，绘制指令仍写入当前 rows */
+  let variantSeen = false;
+  let frameOpCount = 0;
+  const frameOpCounts: number[] = [];
+  const frames: Grid[] = [];
+
+  const pushCurrentFrame = (): void => {
+    if (!rows) return;
+    frames.push({ rows });
+    frameOpCounts.push(frameOpCount);
+    rows = null;
+    frameOpCount = 0;
+  };
 
   const lines = source.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -196,12 +222,12 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
     const op = (tokens[0] || "").toLowerCase().replace(/:$/, "");
     if (!OP_NAMES.includes(op)) {
       throw new DslError(
-        `第 ${lineNo} 行：未知指令 "${tokens[0]}"。可用：size/bg/rect/rectt/frame/framet/pattern/line/hline/vline/pixel/fill/ellipse/circle/mirror/palette`,
+        `第 ${lineNo} 行：未知指令 "${tokens[0]}"。可用：size/bg/rect/rectt/frame/framet/pattern/line/hline/vline/pixel/fill/ellipse/circle/mirror/palette/variant/erase`,
       );
     }
 
     if (op === "size" || op === "canvas") {
-      if (rows) throw new DslError(`第 ${lineNo} 行：size 必须放在所有绘图指令之前`);
+      if (rows || variantSeen) throw new DslError(`第 ${lineNo} 行：size 必须放在所有绘图指令之前`);
       if (sizeSeen) throw new DslError(`第 ${lineNo} 行：size 只能出现一次`);
       if (tokens.length !== 3) {
         throw new DslError(`第 ${lineNo} 行：size 需要两个参数，例如 size 16 16`);
@@ -225,6 +251,9 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
       if (!sizeSeen) {
         throw new DslError(`第 ${lineNo} 行：palette 必须放在 size 之后`);
       }
+      if (variantSeen) {
+        throw new DslError(`第 ${lineNo} 行：palette 必须放在所有 variant 之前（整组共用或按序对应）`);
+      }
       const parsed = parsePaletteDirective(tokens.slice(1), lineNo, palettes.length + 1);
       for (const p of parsed) {
         if (palettes.length >= MAX_PALETTES) {
@@ -236,7 +265,55 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
       continue;
     }
 
+    if (op === "variant") {
+      if (!sizeSeen) {
+        throw new DslError(`第 ${lineNo} 行：variant 必须放在 size 之后`);
+      }
+      const spec = parseVariantDirective(tokens.slice(1), lineNo);
+      if (spec.index === 1) {
+        if (variantSeen || frames.length) {
+          throw new DslError(`第 ${lineNo} 行：variant 1 只能出现一次，且必须是第一帧`);
+        }
+        if (rows) {
+          throw new DslError(`第 ${lineNo} 行：使用 variant 时，请先写 variant 1，再写绘图指令`);
+        }
+        if (spec.from !== undefined || spec.blank) {
+          throw new DslError(`第 ${lineNo} 行：variant 1 不能使用 from/blank（它本身就是第一帧）`);
+        }
+        rows = makeRows(width, height);
+      } else {
+        if (!variantSeen) {
+          throw new DslError(`第 ${lineNo} 行：variant 必须从 variant 1 开始连续编号`);
+        }
+        pushCurrentFrame();
+        const expected = frames.length + 1;
+        if (spec.index !== expected) {
+          throw new DslError(
+            `第 ${lineNo} 行：variant 编号必须连续，期望 variant ${expected}，收到 variant ${spec.index}`,
+          );
+        }
+        if (spec.from !== undefined) {
+          if (spec.from < 1 || spec.from > frames.length) {
+            throw new DslError(
+              `第 ${lineNo} 行：variant ${spec.index} from ${spec.from} 引用了不存在的帧（当前已有 ${frames.length} 帧）`,
+            );
+          }
+          rows = cloneRows(frames[spec.from - 1].rows);
+        } else if (spec.blank) {
+          rows = makeRows(width, height);
+        } else {
+          rows = cloneRows(frames[frames.length - 1].rows);
+        }
+      }
+      variantSeen = true;
+      canonicalOps.push(
+        `variant ${spec.index}` + (spec.blank ? " blank" : spec.from !== undefined ? ` from ${spec.from}` : ""),
+      );
+      continue;
+    }
+
     if (!rows) rows = makeRows(width, height);
+    frameOpCount++;
 
     switch (op) {
       case "bg":
@@ -255,6 +332,26 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
           for (let px = x; px < x + w; px++) rows[py][px] = c;
         }
         canonicalOps.push(`rect ${x} ${y} ${w} ${h} ${c}`);
+        shapeOpCount++;
+        break;
+      }
+
+      case "erase": {
+        if (tokens.length !== 5) {
+          throw new DslError(`第 ${lineNo} 行：erase 需要 x y 宽 高 四个参数`);
+        }
+        const x = intToken(tokens[1], lineNo, "x");
+        const y = intToken(tokens[2], lineNo, "y");
+        const w = intToken(tokens[3], lineNo, "宽度");
+        const h = intToken(tokens[4], lineNo, "高度");
+        if (w <= 0 || h <= 0) throw new DslError(`第 ${lineNo} 行：宽度和高度必须为正数`);
+        if (x < 0 || y < 0 || x + w > width || y + h > height) {
+          throw new DslError(`第 ${lineNo} 行：erase 超出 ${width}×${height} 画布`);
+        }
+        for (let py = y; py < y + h; py++) {
+          for (let px = x; px < x + w; px++) rows[py][px] = ".";
+        }
+        canonicalOps.push(`erase ${x} ${y} ${w} ${h}`);
         shapeOpCount++;
         break;
       }
@@ -492,6 +589,29 @@ export function compileDSL(source: string, hint: SizeHint | null = null): DslCom
     }
   }
 
+  if (variantSeen) {
+    pushCurrentFrame();
+    if (!frames.length) {
+      throw new DslError("DSL 中使用了 variant，但没有编译出任何帧");
+    }
+    if (frameOpCounts[0] === 0) {
+      throw new DslError("variant 1 没有绘制任何内容；第一帧需要画出完整画面");
+    }
+    if (shapeOpCount === 0) {
+      throw new DslError("DSL 中没有实际绘制形状；请至少使用 rect/frame/line/pixel/ellipse/circle 画一个主体");
+    }
+    const source = [`size ${width} ${height}`, ...canonicalPalettes, ...canonicalOps].join("\n");
+    return {
+      grid: frames[0],
+      frames,
+      source,
+      width,
+      height,
+      ...(palettes.length ? { palettes } : {}),
+      ...(comments.length ? { comments } : {}),
+    };
+  }
+
   if (!rows) {
     throw new DslError("DSL 中没有任何绘图指令；至少需要一条 rect/frame/line/pixel 等指令");
   }
@@ -535,6 +655,52 @@ function collectComment(raw: string, lineNo: number, out: DslComment[]): void {
     const txt = (m[2] ?? "").trim();
     if (txt) out.push({ line: lineNo, text: txt });
   }
+}
+
+/**
+ * 解析 `variant ...` 参数：
+ * - `variant 1` -> 第一帧，空白画布
+ * - `variant 2` -> 从上一帧复制，再叠加后续绘图指令
+ * - `variant 2 from 1` -> 从第 1 帧复制
+ * - `variant 2 blank` -> 从空白画布开始
+ */
+interface VariantSpec {
+  index: number;
+  from?: number;
+  blank: boolean;
+}
+
+function parseVariantDirective(args: string[], lineNo: number): VariantSpec {
+  if (args.length < 1 || args.length > 3) {
+    throw new DslError(
+      `第 ${lineNo} 行：variant 需要帧号，可选 "from N" 或 "blank"，例如 variant 2 / variant 2 from 1 / variant 3 blank`,
+    );
+  }
+  const index = intToken(args[0], lineNo, "variant 帧号");
+  if (index < 1 || index > MAX_VARIANTS) {
+    throw new DslError(`第 ${lineNo} 行：variant 帧号必须在 1..${MAX_VARIANTS} 之间（画面变体最多 ${MAX_VARIANTS} 帧）`);
+  }
+
+  let from: number | undefined;
+  let blank = false;
+  if (args.length === 2) {
+    const mode = args[1].toLowerCase();
+    if (mode === "blank") {
+      blank = true;
+    } else {
+      throw new DslError(`第 ${lineNo} 行：variant 的第二个参数只能是 "blank" 或 "from N"`);
+    }
+  } else if (args.length === 3) {
+    if (args[1].toLowerCase() !== "from") {
+      throw new DslError(`第 ${lineNo} 行：variant 的第二个参数只能是 "blank" 或 "from N"`);
+    }
+    from = intToken(args[2], lineNo, "from 帧号");
+    if (from < 1) {
+      throw new DslError(`第 ${lineNo} 行：variant from 的帧号必须从 1 开始`);
+    }
+  }
+
+  return { index, ...(from !== undefined ? { from } : {}), blank };
 }
 
 /**

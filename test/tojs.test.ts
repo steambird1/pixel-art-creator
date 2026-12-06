@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { PNG } from "pngjs";
 import { combineTiles, renderDiffPNG, renderPNG } from "../src/render.js";
 import { parseAIOutput } from "../src/parse.js";
-import { diffGrids, mergeTilesInLayout, parsedToGrid, splitGridToTiles, toJs } from "../src/tojs.js";
+import { diffGrids, mergeTilesInLayout, parsedToGrid, parsedFrames, parsedFrame, splitGridToTiles, toJs } from "../src/tojs.js";
 import { sizeHintFrom } from "../src/validate.js";
 import { compileDSL } from "../src/dsl.js";
 import { transformGrid } from "../src/symmetry.js";
@@ -175,4 +175,17 @@ test("diffGrids / renderDiffPNG: 合并前后差异统计与高亮", () => {
   assert.equal(decoded.data[changedIdx + 2], 255);
   const unchangedIdx = (0 * 32 + 0) << 2;
   assert.equal(decoded.data[unchangedIdx], 24);
+});
+
+test("toJs: parsedFrames / parsedFrame 可从多帧 DSL 取指定帧生成代码", () => {
+  const parsed = parseAIOutput(
+    "```dsl\nsize 16 16\nvariant 1\nrect 1 1 2 2 5\nvariant 2\npixel 8 8 2\n```",
+  );
+  assert.equal(parsedFrames(parsed).length, 2);
+  const second = parsedFrame(parsed, 1);
+  const grid = parsedToGrid(second);
+  assert.equal(grid.rows[1][1], "5");
+  assert.equal(grid.rows[8][8], "2");
+  const js = toJs(second);
+  assert.match(js.code, /2/);
 });

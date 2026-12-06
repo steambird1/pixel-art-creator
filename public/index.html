@@ -86,11 +86,29 @@
       </details>
       <div class="composer-opts">
         <label><input type="checkbox" id="groupToggle"> 组图</label>
-        <label title="1–9 张；勾选“AI 指定调色板”时以模型输出的 palette 行数为准">张数
+        <label title="画面变体：同一调色板下多帧小幅变化；调色板变体：同一画面多套配色">类型
+          <select id="groupMode" disabled>
+            <option value="frames">画面变体 / 动画</option>
+            <option value="palette">调色板变体</option>
+          </select>
+        </label>
+        <label title="1–9 张；画面变体时为帧数">张数
           <input id="groupCount" type="number" min="1" max="9" value="4" disabled>
         </label>
-        <label title="允许 AI 用 palette 指令按你的描述自行选择调色板（预设或自定义 15 色）；组图时可为每张指定"><input type="checkbox" id="groupAiPalette"> AI 指定调色板</label>
-        <label title="为每张图单独选择调色板；不勾选时自动轮换预设（AI 指定调色板时不生效）"><input type="checkbox" id="groupPerPalette" disabled> 每图单独调色板</label>
+        <label title="画面变体默认整组共用一套调色板；调色板变体可选择每张不同">调色板
+          <select id="groupPaletteMode" disabled>
+            <option value="same">相同调色板</option>
+            <option value="per-image">每图不同</option>
+            <option value="ai">AI 指定</option>
+          </select>
+        </label>
+        <label id="groupDeltaLabel" title="仅画面变体：限制相邻帧的改动幅度" hidden>帧间改动
+          <select id="groupDelta">
+            <option value="small">轻微（推荐）</option>
+            <option value="medium">中等</option>
+            <option value="free">自由</option>
+          </select>
+        </label>
       </div>
       <div id="groupPalettes" class="group-palettes" hidden></div>
       <div class="composer-size" title="目标画布尺寸；tile 固定 16×16，例如 10×8 tiles = 160×128">

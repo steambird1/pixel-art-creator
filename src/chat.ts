@@ -26,7 +26,7 @@ function buildSystemPrompt(): string {
     "2. `size` 必须与程序注入的目标尺寸一致；tile 固定 16×16（宽 10 tile、高 8 tile = 160×128）；未注入时默认 16 16；画布范围 4..256。不要从用户消息文字里猜测尺寸。",
     "3. 坐标从 0 开始，x 向右、y 向下；所有图形必须完全在画布内，越界会被拒绝。",
     "4. 颜色只允许 `.` 和 `1`-`f`；`rect` 是填充、`frame` 是边框；参数个数必须严格匹配示例。",
-    "5. 只有程序要求“AI 指定调色板”时才可输出 `palette` 指令（预设名或 `palette custom` + 15 个 #RRGGBB）；否则不要输出。",
+    "5. 只有程序要求“AI 指定调色板”时才可输出 `palette` 指令（预设名或 `palette custom` + 15 个 #RRGGBB）；否则不要输出。画面变体组最多只允许 1 行 palette，整组共用。",
     "6. 颜色字符：`1` 白 / `2` 红 / `3` 粉 / `4` 橙 / `5` 黄 / `6` 青 / `7` 绿 / `8` 蓝 / `9` 浅蓝 / `a` 紫 / `b` 浅紫 / `c` 深紫 / `d` 浅棕 / `e` 深棕 / `f` 黑，`.` 透明。",
     "7. 必须画出可辨认的主体；禁止全透明、纯背景或占位符。",
     "8. 多轮修改输出**完整 DSL**，不要只给 diff；保留用户没有要求修改的指令。",
@@ -37,6 +37,7 @@ function buildSystemPrompt(): string {
     "13. 允许注释：`#` 与 `//` 开头的注释、以及指令行尾注释都会被编译器忽略，不影响渲染；可在不违反“只输出一个 dsl 块”的前提下，用注释标注意图/分区，便于人和 AI 对齐；注释放在 dsl 代码块内，不要写在块外；不要注释掉 `size`/`palette` 等必需行，除非你确实要禁用它们；保留用户已写的注释。",
     "14. 用户可能在对话之外手动编辑 DSL（包括在空会话中从零编写、为 DSL 添加注释）；历史中最新的 DSL 即用户当前意图，下一轮要基于它修改，保留用户改动与注释，不要回退；若收到“用户手动修改”的系统提示，请先对齐再按用户本轮要求修改。",
     "15. 画布大于 16×16 时优先复用 tile：大色块/地板/墙体用 `rectt tx ty tw th C` / `framet tx ty tw th C`（坐标和宽高都是 tile 单位，不是像素）；先画一块标准 tile，再用 `pattern tx ty tw th sx sy [rot=0|90|180|270] [flip=none|x|y|xy]` 复制，不要重复画同一块。`pattern` 的源区域必须先画好；`rot=90/270` 要求源块为正方形。同一形状的不同朝向只算一个定义。",
+    "16. 只有程序明确要求“画面变体组”时才使用 `variant`；`variant 1` 画完整画面，`variant 2..N` 默认继承上一帧并只写局部差异，整组共用同一调色板。`frame` 是矩形边框，不是动画帧。",
     "",
     "## 最小示例",
     "```dsl",
@@ -146,8 +147,14 @@ export interface GenerateOptions {
   palette?: Palette;
   /** 允许模型用 `palette` 指令自行指定调色板（组图时每张一个） */
   paletteByAI?: boolean;
-  /** 组图张数，仅用于提示模型应输出几个 palette（缺省 1） */
+  /** 组图张数，仅用于提示模型应输出几个 palette / 帧（缺省 1） */
   paletteCount?: number;
+  /** 组图类型：画面变体（多帧同一调色板） / 调色板变体（同一画面多套配色） */
+  groupMode?: "frames" | "palette";
+  /** 画面变体组的帧数 */
+  groupCount?: number;
+  /** 画面变体组相邻帧的允许改动幅度（仅影响提示词） */
+  frameDelta?: "small" | "medium" | "free";
   /**
    * 用户在对话之外手动修改 DSL 的摘要（问答第 2 点）。
    * 注入为“系统提示”，告知模型这些改动不是模型输出、应以最新 DSL 为准并尊重之；不写入会话历史。
@@ -212,40 +219,114 @@ export async function generateWithRepair(
     });
   }
   messages.push({ role: "user", content: userMessage });
-  if (options.paletteByAI) {
-    const count = Math.max(1, Math.min(9, Math.floor(options.paletteCount ?? 1)));
+  const groupMode: "frames" | "palette" | undefined =
+    options.groupMode === "frames"
+      ? "frames"
+      : options.groupMode === "palette" || options.paletteByAI
+        ? "palette"
+        : undefined;
+  const groupCount = Math.max(1, Math.min(9, Math.floor(options.groupCount ?? options.paletteCount ?? 1)));
+  const paletteTable = palette.colors
+    .map((hex, i) => `${(i + 1).toString(16)}=${hex}`)
+    .join(" ");
+
+  if (groupMode === "frames") {
+    const deltaHint =
+      options.frameDelta === "free"
+        ? "允许较大变化，但仍要保持同一场景和主体"
+        : options.frameDelta === "medium"
+          ? "目标改动低于 25% 像素"
+          : "目标改动低于 10%–15% 像素";
     messages.push({
       role: "user",
       content:
-        `本轮允许你自行决定调色板（${count > 1 ? `组图 ${count} 张，每张一行` : "共 1 张"}）。` +
-        "请在 `size` 行之后、绘图指令之前添加 palette 指令：\n" +
-        "- 预设：`palette default` / `gameboy` / `nes` / `pastel` / `monochrome` / `sepia` / `neon` / `warm` / `cool`；\n" +
-        "- 自定义：`palette custom #RRGGBB #RRGGBB ...`（必须正好 15 个颜色，依次对应 1-f）；\n" +
-        `- ${count > 1 ? `组图请输出 ${count} 行 palette（也可以一行写多个预设名），顺序对应第 1..${count} 张；` : "单图只需 1 行 palette。"}` +
-        "若用户没有特别要求，请选择与主题匹配、角色语义清晰的调色板，不要解释。",
+        `本轮是**画面变体组**（动画/画面变体），请输出 ${groupCount} 帧，所有帧共用同一套调色板。\n` +
+        `请只用一个 dsl 代码块，按顺序写 variant 1 .. variant ${groupCount}：\n` +
+        "- variant 1 绘制完整画面；\n" +
+        "- variant 2..N 默认继承上一帧，只写相对上一帧的修改（少量 rect/pixel/erase）；\n" +
+        "- 需要从空白或更早的帧重新开始时，用 `variant k blank` 或 `variant k from j`；\n" +
+        `- 保持画布尺寸、背景、主体位置/大小、轮廓和颜色字符不变；${deltaHint}；\n` +
+        "- 不要用 `bg` 重画整帧，不要输出多个 dsl 代码块；\n" +
+        (options.paletteByAI
+          ? "- 允许你自行指定调色板，但整组只能输出 1 行 `palette`，所有帧共用；不要为每帧写不同 palette。\n"
+          : "- 不要输出 `palette` 指令，直接使用程序给出的调色板。\n") +
+        "如果用户描述的帧数与本轮要求不同，以本轮的帧数为准。",
     });
-    if (palette.name !== DEFAULT_PALETTE.name) {
-      const table = palette.colors
-        .map((hex, i) => `${(i + 1).toString(16)}=${hex}`)
-        .join(" ");
+    if (options.paletteByAI) {
       messages.push({
         role: "user",
         content:
-          `（参考）会话当前调色板「${palette.label ?? palette.name}」：${table}。` +
-          "只有在你选择 `palette default` 或相同顺序的自定义色板时才需要遵循这套语义。",
+          "调色板可选：`palette default` / `gameboy` / `nes` / `pastel` / `monochrome` / `sepia` / `neon` / `warm` / `cool`；" +
+          "或 `palette custom` + 正好 15 个 #RRGGBB。整组只写 1 行，放在 size 之后、variant 1 之前。",
+      });
+      if (palette.name !== DEFAULT_PALETTE.name) {
+        messages.push({
+          role: "user",
+          content:
+            `（参考）会话当前调色板「${palette.label ?? palette.name}」：${paletteTable}。` +
+            "只有在你选择 `palette default` 或相同顺序的自定义色板时才需要遵循这套语义。",
+        });
+      }
+    } else if (palette.name !== DEFAULT_PALETTE.name) {
+      messages.push({
+        role: "user",
+        content:
+          `整组使用调色板「${palette.label ?? palette.name}」：${paletteTable}。` +
+          "请按这套颜色的语义选择字符（1-f）；忽略 prompt.md 里固定的颜色名称/hex，以本轮表格为准。" +
+          "仍然只输出 DSL，不要输出 hex 或 palette 指令。",
       });
     }
-  } else if (palette.name !== DEFAULT_PALETTE.name) {
-    const table = palette.colors
-      .map((hex, i) => `${(i + 1).toString(16)}=${hex}`)
-      .join(" ");
+  } else if (groupMode === "palette") {
+    if (options.paletteByAI) {
+      messages.push({
+        role: "user",
+        content:
+          `本轮允许你自行决定调色板（${groupCount > 1 ? `组图 ${groupCount} 张，每张一行` : "共 1 张"}）。` +
+          "请在 `size` 行之后、绘图指令之前添加 palette 指令：\n" +
+          "- 预设：`palette default` / `gameboy` / `nes` / `pastel` / `monochrome` / `sepia` / `neon` / `warm` / `cool`；\n" +
+          "- 自定义：`palette custom #RRGGBB #RRGGBB ...`（必须正好 15 个颜色，依次对应 1-f）；\n" +
+          `- ${groupCount > 1 ? `组图请输出 ${groupCount} 行 palette（也可以一行写多个预设名），顺序对应第 1..${groupCount} 张；` : "单图只需 1 行 palette。"}` +
+          "若用户没有特别要求，请选择与主题匹配、角色语义清晰的调色板，不要解释。",
+      });
+      if (palette.name !== DEFAULT_PALETTE.name) {
+        messages.push({
+          role: "user",
+          content:
+            `（参考）会话当前调色板「${palette.label ?? palette.name}」：${paletteTable}。` +
+            "只有在你选择 `palette default` 或相同顺序的自定义色板时才需要遵循这套语义。",
+        });
+      }
+    } else {
+      messages.push({
+        role: "user",
+        content:
+          "本轮是调色板变体组：只输出一帧画面，不要使用 `variant` 指令；颜色由程序按组内顺序绑定。" +
+          "如果程序没有要求 AI 指定调色板，请不要输出 `palette` 指令。",
+      });
+      if (palette.name !== DEFAULT_PALETTE.name) {
+        messages.push({
+          role: "user",
+          content:
+            `本轮使用调色板「${palette.label ?? palette.name}」：${paletteTable}。` +
+            "请按这套颜色的语义选择字符（1-f）；忽略 prompt.md 里固定的颜色名称/hex，以本轮表格为准。" +
+            "仍然只输出 DSL，不要输出 hex 或 palette 指令。",
+        });
+      }
+    }
+  } else {
     messages.push({
       role: "user",
-      content:
-        `本轮使用调色板「${palette.label ?? palette.name}」：${table}。` +
-        "请按这套颜色的语义选择字符（1-f）；忽略 prompt.md 里固定的颜色名称/hex，以本轮表格为准。" +
-        "仍然只输出 DSL，不要输出 hex 或 palette 指令。",
+      content: "本轮不是画面变体组：只输出一帧，不要使用 `variant` 指令。",
     });
+    if (palette.name !== DEFAULT_PALETTE.name) {
+      messages.push({
+        role: "user",
+        content:
+          `本轮使用调色板「${palette.label ?? palette.name}」：${paletteTable}。` +
+          "请按这套颜色的语义选择字符（1-f）；忽略 prompt.md 里固定的颜色名称/hex，以本轮表格为准。" +
+          "仍然只输出 DSL，不要输出 hex 或 palette 指令。",
+      });
+    }
   }
   const retryHint = options.retryError?.trim().slice(0, 1000);
   if (retryHint) {
@@ -374,7 +455,7 @@ export async function generateWithRepair(
       continue;
     }
 
-    const outcome = tryValidate(raw, hint.width, hint.height, layoutHint);
+    const outcome = tryValidate(raw, hint.width, hint.height, layoutHint, groupMode);
     if ("error" in outcome) {
       errors.push(outcome.error);
       record(outcome.error);
@@ -442,6 +523,7 @@ function tryValidate(
   width: number,
   height: number,
   layoutHint: { width: number; height: number } | null,
+  groupMode?: "frames" | "palette",
 ): { historyCode: string; parsed: ParseResult; note?: string } | { error: string; kind: "parse" | "validate"; format?: "dsl" | "img" } {
   let parsed: ParseResult;
   try {
@@ -459,6 +541,22 @@ function tryValidate(
       error: invalid,
       kind: "validate",
       ...(repaired.parsed.format ? { format: repaired.parsed.format } : {}),
+    };
+  }
+  if (groupMode !== "frames" && repaired.parsed.frames?.length) {
+    return {
+      error: "本轮不是画面变体组，不要使用 `variant` 指令；请只输出一帧完整画面。",
+      kind: "validate",
+      format: "dsl",
+    };
+  }
+  if (groupMode === "frames" && (parsed.palettes?.length ?? 0) > 1) {
+    return {
+      error:
+        `画面变体组只能使用一套调色板，但收到 ${parsed.palettes?.length} 行 palette。` +
+        "请只保留 1 行 palette（整组共用），或删除 palette 使用程序给出的调色板。",
+      kind: "validate",
+      format: "dsl",
     };
   }
   return {

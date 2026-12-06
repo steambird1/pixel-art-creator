@@ -4,7 +4,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { config } from "./config.js";
 import { BudgetExceededError, GenerationError, generateWithRepair } from "./chat.js";
-import { combineTiles, gridSize, renderDiffPNG, renderPNG } from "./render.js";
+import { gridSize, renderDiffPNG, renderPNG } from "./render.js";
 import { isTierKey, nextTierKey, tierForKey, type TierKey } from "./modes.js";
 import { parseAIOutput } from "./parse.js";
 import { diffDslLines, paletteSignature, resolveEditedPalettes } from "./dslEdit.js";
@@ -26,6 +26,8 @@ import {
   toJs,
   isJsOutputMode,
   parsedToGrid,
+  parsedFrames,
+  parsedFrame,
   splitGridToTiles,
   mergeTilesInLayout,
   mergeGroupsInLayout,
@@ -78,19 +80,22 @@ function rebuildGallery(s: SessionState): void {
     .map((variants, groupIndex) => {
       const first = variants[0];
       const groupCount = variants.length;
+      const isFrames = first.groupKind === "frames";
       const images = variants
-        .map((t) => {
+        .map((t, i) => {
           const src = `${t.png}?v=${encodeURIComponent(t.updatedAt ?? t.createdAt)}`;
           const pal = t.palette ? escapeHTML(t.palette.label ?? t.palette.name) : "";
+          const tag = isFrames ? `帧 ${i + 1}/${groupCount}` : pal;
           return (
             `<span class="gallery-variant"><a href="${src}" target="_blank"><img src="${src}" alt="turn ${t.index}"></a>` +
-            (pal ? `<small>${pal}</small>` : "") +
+            (tag ? `<small>${tag}</small>` : "") +
             `</span>`
           );
         })
         .join("");
       const tiles = first.tileStats ? ` · ${first.tileStats.total} tiles` : "";
-      const pal = groupCount === 1 && first.palette ? ` · ${escapeHTML(first.palette.label ?? first.palette.name)}` : "";
+      const pal = first.palette && (groupCount === 1 || isFrames) ? ` · ${escapeHTML(first.palette.label ?? first.palette.name)}` : "";
+      const groupLabel = groupCount > 1 ? (isFrames ? ` · 画面变体 ${groupCount} 帧` : ` · 调色板变体 ${groupCount} 张`) : "";
       const srcTag = variants.some((t) => t.source === "trace")
         ? " · 描摹"
         : variants.some((t) => t.source === "manual")
@@ -100,7 +105,7 @@ function rebuildGallery(s: SessionState): void {
       const cost = variants.reduce((sum, t) => sum + (t.cost ?? 0), 0);
       return (
         `<figure><div class="gallery-imgs">${images}</div>` +
-        `<figcaption>第 ${groupIndex + 1} 轮${groupCount > 1 ? ` · 组图 ${groupCount} 张` : ""} · ${first.width}×${first.height}${tiles}${pal}${srcTag}${edited} · ¥${cost.toFixed(4)}<br>${escapeHTML(first.prompt)}</figcaption></figure>`
+        `<figcaption>第 ${groupIndex + 1} 轮${groupLabel} · ${first.width}×${first.height}${tiles}${pal}${srcTag}${edited} · ¥${cost.toFixed(4)}<br>${escapeHTML(first.prompt)}</figcaption></figure>`
       );
     })
     .join("\n");
@@ -213,7 +218,12 @@ function sanitizeWeights(input: unknown): Partial<MergeWeights> | undefined {
 /** 合并计划的基准：首次合并前的代码（DSL 优先），保证可回退/换阈值重算 */
 function baseParsedForTurn(turn: TurnRecord): ParseResult {
   const source = turn.baseCode ?? turn.dsl ?? turn.code;
-  return parseAIOutput(source, { width: turn.width, height: turn.height });
+  const parsed = parseAIOutput(source, { width: turn.width, height: turn.height });
+  // 画面变体组：完整 DSL 里有多帧，必须取当前成员对应的那一帧
+  if (turn.groupKind === "frames" && turn.variantIndex && parsed.frames?.length) {
+    return parsedFrame(parsed, turn.variantIndex - 1);
+  }
+  return parsed;
 }
 
 /** 读取已保存 DSL 的 palette 声明；旧 DSL 解析失败时视为无法比较 */
@@ -498,7 +508,8 @@ app.post("/api/session/:id/turn/:index/dsl", (req, res) => {
     return res.status(400).json({ error: "这里只能保存 DSL，不能保存旧版 img / CombinedTiles 代码" });
   }
 
-  const grid = parsedToGrid(parsed);
+  const parsedGrids = parsedFrames(parsed);
+  const grid = parsedGrids[0];
   const { width, height } = gridSize(grid);
   const invalid = validateResult(parsed, { width, height });
   if (invalid) return res.status(400).json({ error: invalid });
@@ -509,6 +520,17 @@ app.post("/api/session/:id/turn/:index/dsl", (req, res) => {
   const members = turn.groupId
     ? s.turns.filter((t) => t.groupId === turn.groupId).sort((a, b) => a.index - b.index)
     : [turn];
+  const isFrames = turn.groupKind === "frames";
+  if (isFrames && parsedGrids.length !== members.length) {
+    return res.status(400).json({
+      error:
+        `该画面变体组共 ${members.length} 帧，编辑后的 DSL 有 ${parsedGrids.length} 帧。` +
+        "第一版暂不支持在手动编辑中增删帧；如需改变帧数，请重新生成。",
+    });
+  }
+  if (isFrames && newPalettes && newPalettes.length > 1) {
+    return res.status(400).json({ error: "画面变体组只能使用一套调色板；palette 行请保留 0 或 1 个。" });
+  }
   const currentPalettes = members.map((m) => resolvePalette(m.palette ?? s.settings.palette));
   const resolved = resolveEditedPalettes(
     oldPalettes,
@@ -523,16 +545,19 @@ app.post("/api/session/:id/turn/:index/dsl", (req, res) => {
     // 先完成整组的 JS 计算；任何一张编译失败都不会改动会话或写盘。
     const prepared = members.map((member, i) => {
       const palette = resolved.palettes[i] ?? currentPalettes[i];
-      return { member, palette, js: toJs(parsed, palette) };
+      const frameIndex = isFrames ? Math.max(0, (member.variantIndex ?? i + 1) - 1) : 0;
+      const frameGrid = isFrames ? parsedGrids[frameIndex] ?? parsedGrids[i] : grid;
+      return { member, palette, grid: frameGrid, js: toJs({ kind: "single", grid: frameGrid }, palette) };
     });
-    for (const { member, palette, js } of prepared) {
-      const png = prepareTurnPng(member, grid, palette, width, height);
+    for (const { member, palette, grid: frameGrid, js } of prepared) {
+      const frameSize = gridSize(frameGrid);
+      const png = prepareTurnPng(member, frameGrid, palette, frameSize.width, frameSize.height);
       writeFileSync(previewPath(s.id, png.file), png.buf);
       // Q1：保存用户原始 DSL（含 #/// 注释，不做规范化丢弃），便于人/AI 对齐；code 仍为规范化 JS
       member.dsl = dsl;
       member.format = "dsl";
-      member.width = width;
-      member.height = height;
+      member.width = frameSize.width;
+      member.height = frameSize.height;
       member.code = js.code;
       member.tileStats = js.tileStats;
       member.palette = palette;
@@ -556,7 +581,12 @@ app.post("/api/session/:id/turn/:index/dsl", (req, res) => {
   if (historyUpdated) s.messages[historyIndex].content = dsl;
 
   // Q2：告知模型“用户手动修改了 DSL”，下一轮 /api/chat 注入
-  const groupLabel = members.length > 1 ? `组图 ${members.length} 张` : `第 ${turn.index} 轮`;
+  const groupLabel =
+    members.length > 1
+      ? turn.groupKind === "frames"
+        ? `画面变体 ${members.length} 帧`
+        : `调色板变体 ${members.length} 张`
+      : `第 ${turn.index} 轮`;
   pushUserEditNotice(s, userEditNotice(groupLabel, beforeDsl, dsl));
 
   saveSession(s);
@@ -955,6 +985,11 @@ app.post("/api/session/:id/dsl", (req, res) => {
   if (parsed.format !== "dsl") {
     return res.status(400).json({ error: "这里只能保存 DSL，不能保存旧版 img / CombinedTiles 代码" });
   }
+  if (parsed.frames && parsed.frames.length > 1) {
+    return res.status(400).json({
+      error: "手动创建暂不支持多帧 DSL；请先生成一次画面变体组，再在该组上手动编辑。",
+    });
+  }
 
   const grid = parsedToGrid(parsed);
   const { width, height } = gridSize(grid);
@@ -1053,7 +1088,6 @@ app.post("/api/chat", async (req, res) => {
     return res.status(400).json({ error: targetSizeParsed });
   }
   const targetSize = targetSizeParsed ?? undefined;
-  const paletteByAI = req.body?.paletteByAI === true;
 
   const modeInput = req.body?.mode ?? s.settings.mode;
   if (!isGenerationMode(modeInput)) {
@@ -1067,12 +1101,24 @@ app.post("/api/chat", async (req, res) => {
   s.settings = { ...s.settings, mode, costLimit: limit };
   saveSession(s);
 
-  // 组图参数：同一份 DSL × N 个调色板；允许 1 张，也允许由 AI 自行指定调色板
+  // 组图参数：
+  // - palette：同一份 DSL × N 个调色板（兼容旧行为）
+  // - frames：一个 DSL 内的 N 个 variant 帧，整组共用一套调色板
   const groupReq = req.body?.group;
+  const groupMode: "frames" | "palette" = groupReq?.mode === "frames" ? "frames" : "palette";
+  const groupRequested = !!groupReq;
   const requestedGroupCount = groupReq
     ? Math.max(1, Math.min(9, Math.floor(Number(groupReq?.count) || 1)))
     : 1;
-  const groupRequested = !!groupReq;
+  const requestedPaletteMode =
+    groupReq?.paletteMode === "same" || groupReq?.paletteMode === "per-image" || groupReq?.paletteMode === "ai"
+      ? (groupReq.paletteMode as "same" | "per-image" | "ai")
+      : undefined;
+  const paletteByAI = requestedPaletteMode === "ai" || req.body?.paletteByAI === true;
+  const frameDelta =
+    groupReq?.delta === "small" || groupReq?.delta === "medium" || groupReq?.delta === "free"
+      ? (groupReq.delta as "small" | "medium" | "free")
+      : undefined;
   const paletteInputs: unknown[] = Array.isArray(groupReq?.palettes) ? groupReq.palettes : [];
   for (let i = 0; i < Math.min(paletteInputs.length, requestedGroupCount); i++) {
     const raw = paletteInputs[i];
@@ -1082,8 +1128,15 @@ app.post("/api/chat", async (req, res) => {
     }
   }
   const sessionPal = sessionPalette(s);
-  const autoPalettes = requestedGroupCount > 1 ? rotatePalettes(sessionPal, requestedGroupCount) : [];
+  // 画面变体组永远整组共用同一套调色板；只有调色板变体组才自动轮换
+  const autoRotate =
+    groupMode === "palette" && !paletteByAI && requestedPaletteMode !== "same" && requestedGroupCount > 1;
+  const autoPalettes = autoRotate ? rotatePalettes(sessionPal, requestedGroupCount) : [];
   const explicitPalettes: Array<Palette | null> = Array.from({ length: requestedGroupCount }, (_, i) => {
+    if (groupMode === "frames") {
+      const raw = paletteInputs[0];
+      return raw ? resolvePalette(raw) : sessionPal;
+    }
     const raw = paletteInputs[i];
     if (raw) return resolvePalette(raw);
     return autoPalettes[i] ?? null;
@@ -1118,6 +1171,8 @@ app.post("/api/chat", async (req, res) => {
       ...(targetSize ? { targetSize } : {}),
       ...(lastTurn ? { defaultSize: { width: lastTurn.width, height: lastTurn.height } } : {}),
       palette: sessionPal,
+      ...(groupRequested ? { groupMode, groupCount: requestedGroupCount } : {}),
+      ...(frameDelta ? { frameDelta } : {}),
       ...(paletteByAI ? { paletteByAI: true, paletteCount: requestedGroupCount } : {}),
       ...(pendingUserEditNotices.length ? { userEditNotices: pendingUserEditNotices } : {}),
       budgetRemaining: remaining,
@@ -1127,26 +1182,38 @@ app.post("/api/chat", async (req, res) => {
       },
     });
 
-    // 渲染：同一份网格 × N 个调色板（组图时不重复调用模型）
-    const grid =
-      outcome.parsed.kind === "single"
-        ? outcome.parsed.grid
-        : combineTiles(outcome.parsed.tiles, outcome.parsed.width, outcome.parsed.height);
+    // 渲染：画面变体组渲染多个帧；调色板变体组渲染同一网格 × N 套配色
+    const frameMode = groupMode === "frames";
+    const frameGrids = parsedFrames(outcome.parsed);
+    const grid = frameGrids[0];
     const { width, height } = gridSize(grid);
     const requestedScale = Math.min(64, Math.max(4, Number(req.body?.scale) || config.defaultScale));
     const scaleCap = Math.max(1, Math.floor(MAX_RENDER_SIDE / Math.max(width, height)));
     const baseScale = Math.max(1, Math.min(requestedScale, scaleCap));
 
-    // AI 自行指定的 palette 优先；组图时张数以模型输出的 palette 行数为准（最多 9）。
+    // AI 自行指定的 palette 优先；调色板变体组的张数以模型输出的 palette 行数为准（最多 9）。
     const aiPalettes = paletteByAI ? outcome.parsed.palettes?.slice(0, 9) ?? [] : [];
-    const groupCount = paletteByAI && groupRequested && aiPalettes.length
-      ? aiPalettes.length
-      : requestedGroupCount;
+    const paletteGroupCount =
+      paletteByAI && groupRequested && aiPalettes.length ? aiPalettes.length : requestedGroupCount;
+    const groupCount = frameMode ? frameGrids.length : paletteGroupCount;
     const groupId = groupCount > 1 ? randomUUID().slice(0, 8) : undefined;
+
+    // 画面变体组：整组共用同一套调色板（AI 指定时取第 1 行，否则会话调色板）
+    const framePalette = (aiPalettes[0] ?? (paletteInputs[0] ? explicitPalettes[0] : sessionPal)) ?? sessionPal;
+    const framePaletteExplicit = !!aiPalettes[0] || paletteInputs[0] != null;
+
     const turnPalettes: Array<Palette | null> = Array.from(
       { length: groupCount },
       (_, i) => aiPalettes[i] ?? explicitPalettes[i] ?? null,
     );
+    const groupWarning =
+      frameMode && groupRequested && frameGrids.length !== requestedGroupCount
+        ? {
+            requested: requestedGroupCount,
+            actual: frameGrids.length,
+            message: `要求 ${requestedGroupCount} 帧，模型实际输出了 ${frameGrids.length} 帧，已按实际帧数生成。`,
+          }
+        : null;
 
     const lastDetail = outcome.attemptDetails[outcome.attemptDetails.length - 1];
     const lastTier = lastDetail?.label ?? MODE_LABEL[mode];
@@ -1156,12 +1223,19 @@ app.post("/api/chat", async (req, res) => {
     let firstPng: Buffer | null = null;
 
     for (let i = 0; i < groupCount; i++) {
-      const palette = turnPalettes[i] ?? sessionPal;
-      const paletteSource: "session" | "explicit" = turnPalettes[i] ? "explicit" : "session";
-      const js = toJs(outcome.parsed, palette);
+      const frameGrid = frameMode ? frameGrids[i] : grid;
+      const palette = frameMode ? framePalette : turnPalettes[i] ?? sessionPal;
+      const paletteSource: "session" | "explicit" = frameMode
+        ? framePaletteExplicit
+          ? "explicit"
+          : "session"
+        : turnPalettes[i]
+          ? "explicit"
+          : "session";
+      const js = toJs({ kind: "single", grid: frameGrid }, palette);
       const turnIndex = s.turns.length + 1;
       const file = `turn_${String(turnIndex).padStart(3, "0")}.png`;
-      const pngBuf = renderPNG(grid, baseScale, palette);
+      const pngBuf = renderPNG(frameGrid, baseScale, palette);
       writeFileSync(previewPath(s.id, file), pngBuf);
       const png = `/preview/${s.id}/${file}`;
       const turn: TurnRecord = {
@@ -1185,6 +1259,7 @@ app.post("/api/chat", async (req, res) => {
         format: outcome.parsed.format ?? "img",
         palette,
         paletteSource,
+        ...(groupRequested ? { groupKind: groupMode, variantIndex: i + 1 } : {}),
         source: "model",
         ...(groupId ? { groupId } : {}),
         ...(i === 0 && outcome.intro ? { intro: outcome.intro } : {}),
@@ -1209,6 +1284,7 @@ app.post("/api/chat", async (req, res) => {
     const first = turns[0];
     const displayTurn = countGenerationTurns(s.turns);
     const repairNote = outcome.attempts > 1 ? `，尝试 ${outcome.attempts} 次（${lastTier}）` : "";
+    const groupNote = groupCount > 1 ? (frameMode ? `，画面变体 ${groupCount} 帧` : `，调色板变体 ${groupCount} 张`) : "";
     if (outcome.repaired) {
       console.log(`[session ${s.id}] 本地修复：${outcome.repaired}`);
     }
@@ -1216,6 +1292,8 @@ app.post("/api/chat", async (req, res) => {
       turn: first,
       turns,
       groupId: groupId ?? null,
+      groupKind: groupRequested ? groupMode : null,
+      groupWarning,
       mode,
       attempts: outcome.attempts,
       tier: lastTier,
@@ -1234,7 +1312,7 @@ app.post("/api/chat", async (req, res) => {
       limit,
       reply:
         `已生成第 ${displayTurn} 轮预览（${width}×${height}` +
-        `${groupCount > 1 ? `，组图 ${groupCount} 张` : ""}${repairNote}，${lastTier}，本次 ¥${outcome.cost.toFixed(4)}）` +
+        `${groupNote}${repairNote}，${lastTier}，本次 ¥${outcome.cost.toFixed(4)}）` +
         (outcome.repaired ? `；本地修正：${outcome.repaired}` : ""),
       image: `data:image/png;base64,${(firstPng ?? Buffer.alloc(0)).toString("base64")}`,
       gallery: `/preview/gallery_${s.id}.html`,

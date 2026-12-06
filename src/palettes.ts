@@ -227,8 +227,8 @@ export function paletteInfo(p: Palette): { name: string; label: string; colors: 
 }
 
 /**
- * 组图自动调色板：第一张用会话调色板，其余按预设顺序轮换。
- * 用于用户只勾选“组图”但没有逐张指定调色板时。
+ * 调色板变体组自动调色板：第一张用会话调色板，其余按预设顺序轮换。
+ * 仅用于“调色板变体”模式；画面变体组整组共用同一套调色板，不调用此函数。
  */
 export function rotatePalettes(sessionPalette: Palette, count: number): Palette[] {
   const n = Math.max(1, Math.floor(count));

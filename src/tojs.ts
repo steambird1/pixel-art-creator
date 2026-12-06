@@ -307,6 +307,19 @@ export function parsedToGrid(result: ParseResult): Grid {
   return combineTiles(result.tiles, result.width, result.height);
 }
 
+/** 解析结果 -> 所有画面变体帧；没有 frames 时视为单帧 */
+export function parsedFrames(result: ParseResult): Grid[] {
+  if (result.frames?.length) return result.frames;
+  return [parsedToGrid(result)];
+}
+
+/** 取某一帧（0 基）；越界时取最后一帧，便于旧数据容错 */
+export function parsedFrame(result: ParseResult, index: number): ParseResult {
+  const frames = parsedFrames(result);
+  const i = Math.max(0, Math.min(frames.length - 1, Math.floor(index)));
+  return { kind: "single", grid: frames[i], ...(result.format ? { format: result.format } : {}) };
+}
+
 /** 比较合并前后网格，返回像素/ tile / 包围盒统计 */
 export function diffGrids(before: Grid, after: Grid, tileSize: number = TILE_SIZE): GridDiffStats {
   const h = Math.min(before.rows.length, after.rows.length);

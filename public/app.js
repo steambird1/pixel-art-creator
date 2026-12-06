@@ -81,6 +81,15 @@ function loadPrefs() {
     if (Number.isFinite(Number(p.costLimit)) && Number(p.costLimit) >= 0) {
       $("costLimit").value = Number(p.costLimit);
     }
+    if (typeof p.groupOn === "boolean") $("groupToggle").checked = p.groupOn;
+    if (p.groupMode === "palette" || p.groupMode === "frames") $("groupMode").value = p.groupMode;
+    if (Number.isFinite(Number(p.groupCount))) {
+      $("groupCount").value = String(Math.max(1, Math.min(9, Number(p.groupCount))));
+    }
+    if (["same", "per-image", "ai"].includes(p.groupPaletteMode)) {
+      $("groupPaletteMode").value = p.groupPaletteMode;
+    }
+    if (["small", "medium", "free"].includes(p.groupDelta)) $("groupDelta").value = p.groupDelta;
     state.sizeUnit = p.sizeUnit === "tile" ? "tile" : "px";
     $("sizeUnit").value = state.sizeUnit;
     applySizeUnitAttrs();
@@ -104,6 +113,11 @@ function savePrefs() {
         mode: $("mode").value,
         jsMode: $("jsMode").value,
         costLimit: Number($("costLimit").value),
+        groupOn: $("groupToggle").checked,
+        groupMode: $("groupMode").value,
+        groupCount: Number($("groupCount").value),
+        groupPaletteMode: $("groupPaletteMode").value,
+        groupDelta: $("groupDelta").value,
         sizeUnit: currentSizeUnit(),
         sizeWidth: state.lastSize.width,
         sizeHeight: state.lastSize.height,
@@ -248,7 +262,10 @@ function setPaletteControls() {
 
 function renderGroupPaletteSelects() {
   const box = $("groupPalettes");
-  const on = $("groupToggle").checked && $("groupPerPalette").checked && !$("groupAiPalette").checked;
+  const on =
+    $("groupToggle").checked &&
+    $("groupMode").value === "palette" &&
+    $("groupPaletteMode").value === "per-image";
   if (!on) {
     box.hidden = true;
     box.innerHTML = "";
@@ -540,6 +557,20 @@ function bubble(role, text, extra = {}) {
   return div;
 }
 
+/** 帧数/张数与界面要求不一致时：提示 + 一键按当前设置重新生成 */
+function appendGroupWarning(el, warning, originalText) {
+  const box = document.createElement("div");
+  box.className = "group-warning";
+  const text = document.createElement("span");
+  text.textContent = `⚠️ ${warning.message}`;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = "重新生成";
+  btn.onclick = () => send(originalText, { isRetry: true });
+  box.append(text, btn);
+  el.appendChild(box);
+}
+
 /** 左侧对话滚到最底部（等布局完成后补一次，避免 scrollHeight 过期） */
 function scrollChatToBottom() {
   const chat = $("chat");
@@ -690,8 +721,9 @@ function groupInfoFor(turn) {
 function turnDisplayLabel(turn, info = groupInfoFor(turn)) {
   if (!turn) return "";
   const groupIndex = info?.groupIndex ?? turn.index;
+  const kind = info?.group?.variants?.[0]?.groupKind === "frames" ? "帧" : "调色板";
   return info && info.variantCount > 1
-    ? `第 ${groupIndex} 轮 · 组图 ${info.variantIndex}/${info.variantCount}`
+    ? `第 ${groupIndex} 轮 · ${kind} ${info.variantIndex}/${info.variantCount}`
     : `第 ${groupIndex} 轮`;
 }
 
@@ -834,17 +866,20 @@ function renderGroupVariants(turn, info = groupInfoFor(turn)) {
     return;
   }
   box.hidden = false;
+  const first = info.group.variants[0];
+  const isFrames = first?.groupKind === "frames";
   info.group.variants.forEach((variant, i) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = variant.index === turn.index ? "active" : "";
     const pal = variant.palette ? paletteLabel(variant.palette) : "";
+    const variantTag = isFrames ? `帧 ${i + 1}/${info.variantCount}` : `${i + 1}/${info.variantCount}${pal ? ` ${pal}` : ""}`;
     btn.title = `${turnDisplayLabel(variant, { ...info, variantIndex: i + 1 })} · ${variant.width}×${variant.height}${pal ? ` · ${pal}` : ""}`;
     const img = document.createElement("img");
     img.src = turnImageUrl(variant);
-    img.alt = `组图变体 ${i + 1}`;
+    img.alt = isFrames ? `画面变体 ${i + 1}` : `调色板变体 ${i + 1}`;
     const label = document.createElement("span");
-    label.textContent = `${i + 1}/${info.variantCount}${pal ? ` ${pal}` : ""}`;
+    label.textContent = variantTag;
     btn.append(img, label);
     btn.onclick = () => showTurn(variant);
     box.appendChild(btn);
@@ -1211,11 +1246,14 @@ function renderHistory() {
     const first = group.variants[0];
     const count = group.variants.length;
     const shown = first;
+    const isFrames = first.groupKind === "frames";
+    const groupLabel =
+      count > 1 ? (isFrames ? `画面变体 ${count} 帧` : `调色板变体 ${count} 张`) : "";
     const pal = shown.palette ? ` · ${paletteLabel(shown.palette)}` : "";
     const tier = shown.source === "trace" ? "本地描摹" : shown.tierLabel ?? MODE_LABEL[shown.mode] ?? "";
     const tiles = shown.tileStats ? ` · ${shown.tileStats.total} tiles` : "";
     const cost = group.variants.reduce((sum, t) => sum + (Number.isFinite(t.cost) ? t.cost : 0), 0);
-    const title = `第 ${groupIndex + 1} 轮${count > 1 ? ` · 组图 ${count} 张` : ""} · ${shown.width}×${shown.height} · ${tier}${tiles}${pal}${Number.isFinite(cost) ? ` · ¥${cost.toFixed(4)}` : ""}`;
+    const title = `第 ${groupIndex + 1} 轮${groupLabel ? ` · ${groupLabel}` : ""} · ${shown.width}×${shown.height} · ${tier}${tiles}${pal}${Number.isFinite(cost) ? ` · ¥${cost.toFixed(4)}` : ""}`;
 
     const fig = document.createElement("figure");
     fig.dataset.turns = group.variants.map((t) => t.index).join(",");
@@ -1225,10 +1263,10 @@ function renderHistory() {
 
     const img = document.createElement("img");
     img.src = turnImageUrl(shown);
-    img.alt = count > 1 ? `第 ${groupIndex + 1} 轮组图` : `turn ${first.index}`;
+    img.alt = count > 1 ? `第 ${groupIndex + 1} 轮${isFrames ? "画面变体" : "组图"}` : `turn ${first.index}`;
     const cap = document.createElement("figcaption");
     cap.textContent =
-      `第 ${groupIndex + 1} 轮${count > 1 ? ` · 组图 ${count} 张` : ""} · ${shown.width}×${shown.height}${pal}` +
+      `第 ${groupIndex + 1} 轮${groupLabel ? ` · ${groupLabel}` : ""} · ${shown.width}×${shown.height}${pal}` +
       (Number.isFinite(cost) ? ` · ¥${cost.toFixed(3)}` : "");
     fig.append(img, cap);
 
@@ -1387,12 +1425,21 @@ async function send(text, opts = {}) {
   try {
     savePrefs();
     const groupOn = $("groupToggle").checked;
-    const paletteByAI = $("groupAiPalette").checked;
+    const selectedGroupMode = $("groupMode").value === "palette" ? "palette" : "frames";
+    const selectedPaletteMode = ["same", "per-image", "ai"].includes($("groupPaletteMode").value)
+      ? $("groupPaletteMode").value
+      : selectedGroupMode === "frames"
+        ? "same"
+        : "per-image";
+    const paletteByAI = selectedPaletteMode === "ai";
     const groupCount = Math.max(1, Math.min(9, Number($("groupCount").value) || 4));
-    const usePerImage = groupOn && $("groupPerPalette").checked && !paletteByAI;
+    const usePerImage = groupOn && selectedGroupMode === "palette" && selectedPaletteMode === "per-image";
     const group = groupOn
       ? {
+          mode: selectedGroupMode,
           count: groupCount,
+          paletteMode: selectedPaletteMode,
+          delta: $("groupDelta").value,
           ...(usePerImage
             ? {
                 palettes: [...$("groupPalettes").querySelectorAll("select")].map((s) => ({
@@ -1423,6 +1470,7 @@ async function send(text, opts = {}) {
       ? `（模型自动修复 ${data.repairs.length} 次：${data.repairs[data.repairs.length - 1].error}）`
       : "";
     const b = bubble("assistant", `${data.reply} ${errNote}`.trim());
+    if (data.groupWarning) appendGroupWarning(b, data.groupWarning, text);
     if (data.gallery) {
       const link = document.createElement("a");
       link.href = data.gallery;
@@ -1678,7 +1726,12 @@ async function saveDslEdit() {
     if (updated) showTurn(updated);
     $("dslBox").open = true;
     const displayLabel = turnDisplayLabel(updated ?? turn);
-    const group = data.turns?.length > 1 ? `（组图 ${data.turns.length} 张已同步）` : "";
+    const group =
+      data.turns?.length > 1
+        ? data.turns[0]?.groupKind === "frames"
+          ? `（画面变体 ${data.turns.length} 帧已同步）`
+          : `（调色板变体 ${data.turns.length} 张已同步）`
+        : "";
     const warning = data.warning ? ` ${data.warning}` : "";
     $("chat").appendChild(
       bubble("hint", `已应用${displayLabel} 的 DSL${group}；未调用模型，未计费。${warning}`),
@@ -1930,16 +1983,26 @@ $("customReset").addEventListener("click", () => setPaletteControls());
 
 function syncGroupPaletteControls() {
   const on = $("groupToggle").checked;
-  const ai = $("groupAiPalette").checked;
+  const mode = $("groupMode").value === "palette" ? "palette" : "frames";
+  $("groupMode").disabled = !on;
   $("groupCount").disabled = !on;
-  $("groupPerPalette").disabled = !on || ai;
-  if (!on || ai) $("groupPerPalette").checked = false;
+  $("groupPaletteMode").disabled = !on;
+  $("groupDeltaLabel").hidden = !on || mode !== "frames";
+
+  const paletteMode = $("groupPaletteMode");
+  const sameOpt = paletteMode.querySelector('option[value="same"]');
+  const perOpt = paletteMode.querySelector('option[value="per-image"]');
+  // 调色板变体 + 相同调色板会得到 N 张完全相同的图；画面变体第一版只支持整组同色。
+  if (sameOpt) sameOpt.disabled = mode === "palette";
+  if (perOpt) perOpt.disabled = mode === "frames";
+  if (mode === "frames" && paletteMode.value === "per-image") paletteMode.value = "same";
+  if (mode === "palette" && paletteMode.value === "same") paletteMode.value = "per-image";
   renderGroupPaletteSelects();
 }
 $("groupToggle").addEventListener("change", syncGroupPaletteControls);
 $("groupCount").addEventListener("input", syncGroupPaletteControls);
-$("groupPerPalette").addEventListener("change", renderGroupPaletteSelects);
-$("groupAiPalette").addEventListener("change", syncGroupPaletteControls);
+$("groupMode").addEventListener("change", syncGroupPaletteControls);
+$("groupPaletteMode").addEventListener("change", renderGroupPaletteSelects);
 
 /* ---------------- 启动 ---------------- */
 
@@ -1948,6 +2011,7 @@ $("groupAiPalette").addEventListener("change", syncGroupPaletteControls);
     loadPrefs();
     updateSizeHint();
     await loadPalettes();
+    syncGroupPaletteControls();
     const id = await refreshSessionList();
     await openSession(id);
   } catch (e) {
